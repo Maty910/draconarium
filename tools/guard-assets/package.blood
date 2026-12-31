@@ -1,0 +1,6 @@
+Package {
+    name: "draconarium.tools.guard_assets"
+    version: "0.1.0"
+    entry: "guard_assets.main"
+    toolchain: "0.0.28"
+}
