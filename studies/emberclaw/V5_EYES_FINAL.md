@@ -70,3 +70,38 @@ blood check v5_eyes_final.blood v5_eyes_final_entry.blood v5_eyes_final_tests.bl
 blood test v5_eyes_final_tests.blood
 ```
 
+
+## Sunk eyes (2026-12-31 "ojos hundidos")
+
+User feedback: eyes looked bulging ("saltones"), and the jade iris was a thin ring
+around a huge black pupil that ended before the aperture edge (black globe showed
+outside the green).
+
+- **Seat**: eye/lid center is `EYE_DEPTH = -0.015` m along the common forward axis
+  from the fitted source center (was +0.065 m). `v5_head.SEAT_DEPTH` and
+  `SEAT_RADIUS = 0.1335` (iris sphere 0.132 + 1.5 mm) carve the orbital seat and the
+  lid-roll arcs around the same center, so skin hugs the globe all around.
+  Apex over the front orbital rim dropped from ~65 mm to ~8 mm.
+- **Iris**: sphere `IRIS_RADIUS = 0.132`; the source cap (~80 deg) is stretched to
+  160 deg, so every angle visible through the aperture is iris. Retains the 32 groups,
+  vertex slots and UVs (UV disc: radius 0 = pupil pole .. 0.5 = 160 deg).
+- **Pupil**: the `pupil_*` group is the old dark globe. Its front cap becomes a vertical
+  oval dome (half-angles 0.20 x 0.28 rad, edge vertices snapped exactly onto the oval)
+  lifted 0.7 mm over the iris; the rest of the globe is tucked 9 mm under the iris, so
+  there is no black globe outside the iris at any angle.
+- Lids: unchanged spherical cap r 0.135 (same lower/top edges), now concentric with the
+  sunk globe; only eyelid vertices differ between open/half/close.
+- Shader (optional, `studies/baku/pro.blood` `make_iris`): radial UV gradient
+  (pale lime near pupil -> jade -> deep teal), coat 0.55. The geometry works with the
+  old shader too.
+
+## 7-key eyelid set (`v5_eyes_final_entry` + `v5_eyes_lid_entry`)
+`v5_eyes_lid_entry.main -- FAMILY/emberclaw.obj OUTPUT_DIR` (build stage `lids`) writes the six lids-only keys
+`emberclaw-blink1of6`, `-blink2of6`, `-half`, `-blink4of6`, `-blink5of6`, `-close` next to the open
+`emberclaw.obj`. Key k has b = k/6; the weight of key k for a blink `b` in [0,1] is
+`w_k = max(0, 1 - 6 |b - k/6|)` (at most two keys non-zero, summing to 1), so the lid sweeps down like a
+curtain at every `b`. Intermediate keys sit 8.5 mm outside the lid sphere so the linear chord never dips under the
+iris sphere (r 0.132 m). `v5_eyes_mix_entry` emulates additive keys for review.
+The Baku scene (`guard_v5{,_render}.blood`) takes `blink_half` (directory of the keys) and `blink_target` (close).
+Gaze keys are rigid rotations about the iris-sphere center (`gaze_extra`) and `verify_blink_iris` fails if any
+iris/pupil vertex leaves the closed lid sphere for `b >= 0.5`.
