@@ -1,0 +1,230 @@
+/// Composable low-haunch / digitigrade hindquarter pass for V5b OBJ assets.
+/// Faces, UVs, group order and vertex ordering are copied verbatim.
+namespace emberclaw.v5_haunch
+
+@derive(Copy, Eq)
+pub enum Region {
+    Body,
+    LegRight,
+    LegLeft,
+    Tail,
+    Flank,
+    Fixed,
+}
+
+@inline
+priv fn smooth(a: f32, b: f32, x: f32) -> f32 {
+    let t = std.num.clamp<f32>((x - a) / (b - a), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+@inline
+priv fn fall(a: f32, b: f32, x: f32) -> f32 {
+    1.0 - smooth(a, b, x)
+}
+
+pub fn resolve_region(name: str) -> Region {
+    if name == "body" || name == "torso_plates" || name == "thigh_scutes" {
+        .Body
+    } else if name == "leg_r" {
+        .LegRight
+    } else if name == "leg_l" {
+        .LegLeft
+    } else if name.starts_with("tail_") {
+        .Tail
+    } else if name.starts_with("wing_") {
+        .Flank
+    } else {
+        .Fixed
+    }
+}
+
+/// Rear pelvis drops by up to 90 mm; the high chest and neck remain unchanged.
+/// Same field applies to torso plates and thigh scutes to preserve their contact.
+pub fn body_point(p: emberclaw.V3) -> emberclaw.V3 {
+    let rear = smooth(0.08, 0.58, -p.z)
+    let above_floor = smooth(0.18, 0.44, p.y)
+    let dy = -0.090 * rear * above_floor
+    emberclaw.v3(p.x, p.y + dy, p.z)
+}
+
+/// Low, slightly splayed thighs and a flexed knee/hock with a visible reverse
+/// curve. The fade keeps the floor-contact region exactly where it was.
+pub fn leg_point(p: emberclaw.V3, side: f32) -> emberclaw.V3 {
+    let height = smooth(0.10, 0.24, p.y)
+    let shorten = -0.12 * (p.y - 0.10) * height
+    let upper = smooth(0.24, 0.54, p.y) * fall(0.62, 0.88, p.y)
+    let knee = smooth(0.27, 0.40, p.y) * fall(0.43, 0.56, p.y)
+    let hock = smooth(0.10, 0.19, p.y) * fall(0.22, 0.32, p.y)
+    let spread = side * 0.038 * upper * fall(0.48, 0.78, std.f32.abs(p.x))
+    let bend_z = 0.050 * knee - 0.044 * hock
+    emberclaw.v3(p.x + spread, p.y + shorten, p.z + bend_z)
+}
+
+/// Tail root follows the dropped rump; the deformation fades along the tail.
+pub fn tail_point(p: emberclaw.V3) -> emberclaw.V3 {
+    let root_fade = fall(0.08, 0.46, -p.z - 0.58)
+    let height = smooth(0.20, 0.48, p.y)
+    emberclaw.v3(p.x, p.y - 0.090 * root_fade * height, p.z)
+}
+
+/// Only the proximal wing/flank patch follows the lower haunch; distal membrane
+/// and spars are left alone.
+pub fn flank_point(p: emberclaw.V3) -> emberclaw.V3 {
+    let near_flank = fall(0.30, 0.72, std.f32.abs(p.x))
+    let rear = smooth(-0.55, -0.05, -p.z)
+    let above_floor = smooth(0.18, 0.42, p.y)
+    emberclaw.v3(p.x, p.y - 0.070 * near_flank * rear * above_floor, p.z)
+}
+
+pub fn point(p: emberclaw.V3, kind: Region) -> emberclaw.V3 {
+    match kind {
+        .Body => body_point(p),
+        .LegRight => leg_point(p, 1.0),
+        .LegLeft => leg_point(p, -1.0),
+        .Tail => tail_point(p),
+        .Flank => flank_point(p),
+        .Fixed => p,
+    }
+}
+
+/// Approximate inverse-transpose for these small smooth vertical/lateral bends.
+pub fn normal(n: emberclaw.V3, p: emberclaw.V3, kind: Region) -> emberclaw.V3 {
+    let e = 0.001f32
+    let px = point(p.add(emberclaw.v3(e, 0.0, 0.0)), kind)
+    let mx = point(p.sub(emberclaw.v3(e, 0.0, 0.0)), kind)
+    let py = point(p.add(emberclaw.v3(0.0, e, 0.0)), kind)
+    let my = point(p.sub(emberclaw.v3(0.0, e, 0.0)), kind)
+    let pz = point(p.add(emberclaw.v3(0.0, 0.0, e)), kind)
+    let mz = point(p.sub(emberclaw.v3(0.0, 0.0, e)), kind)
+    let jx = px.sub(mx).mul(0.5 / e)
+    let jy = py.sub(my).mul(0.5 / e)
+    let jz = pz.sub(mz).mul(0.5 / e)
+    let det = jx.dot(jy.cross(jz))
+    if std.f32.abs(det) < 1.0e-5 { return n.unit() }
+    jy.cross(jz).mul(n.x).add(jz.cross(jx).mul(n.y)).add(jx.cross(jy).mul(n.z))
+        .mul(1.0 / det).unit()
+}
+
+priv fn skip_ws(data: [u8], i_in: u64, end: u64) -> u64 {
+    let i = i_in
+    while i < end && (data[i] == 32u8 || data[i] == 9u8) { i += 1 }
+    i
+}
+
+priv fn token_end(data: [u8], i_in: u64, end: u64) -> u64 {
+    let i = i_in
+    while i < end && data[i] != 32u8 && data[i] != 9u8 { i += 1 }
+    i
+}
+
+priv fn number(data: [u8], start: u64, end: u64) -> f32 {
+    let parsed = std.num.parse_f64(std.text.from_utf8_slice(data[start..end]) ?? "0") ?? 0.0
+    parsed.to_f32()
+}
+
+priv fn triple(data: [u8], start: u64, end: u64) -> emberclaw.V3 {
+    let a = skip_ws(data, start, end)
+    let b = token_end(data, a, end)
+    let c = skip_ws(data, b, end)
+    let d = token_end(data, c, end)
+    let e = skip_ws(data, d, end)
+    let f = token_end(data, e, end)
+    emberclaw.v3(number(data, a, b), number(data, c, d), number(data, e, f))
+}
+
+priv fn line_name(data: [u8], start: u64, end: u64, prefix_len: u64) -> str {
+    let a = skip_ws(data, start + prefix_len, end)
+    std.text.from_utf8_slice(data[a..end]) ?? ""
+}
+
+priv fn copy_line(mut out: std.bytes.Bytes, source: [u8], start: u64, end: u64, had_nl: bool) {
+    out.push_bytes(source[start..end])
+    if had_nl { out.push_byte(10u8) }
+}
+
+/// Preserve all non-coordinate records and exact face/UV data while deforming
+/// only the named body, hind-leg, tail-root and flank-attached groups.
+pub fn adapt_obj(source: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(source.len)
+    let active: str = ""
+    let obj_positions: Vec<emberclaw.V3> = Vec.new<emberclaw.V3>()
+    let normal_index = 0u64
+    let i = 0u64
+    while i < source.len {
+        let start = i
+        while i < source.len && source[i] != 10u8 { i += 1 }
+        let end = i
+        let had_nl = i < source.len
+        if had_nl { i += 1 }
+        let cr_end = if end > start && source[end - 1u64] == 13u8 { end - 1u64 } else { end }
+        let len = cr_end - start
+        if len >= 2u64 && source[start] == 111u8 && source[start + 1u64] == 32u8 {
+            active = line_name(source, start, cr_end, 2u64)
+            obj_positions.clear()
+            normal_index = 0u64
+            copy_line(mut out, source, start, end, had_nl)
+        } else if len >= 2u64 && source[start] == 103u8 && source[start + 1u64] == 32u8 {
+            let group = line_name(source, start, cr_end, 2u64)
+            if group.len() > 0 { active = group }
+            copy_line(mut out, source, start, end, had_nl)
+        } else if len >= 2u64 && source[start] == 118u8 && source[start + 1u64] == 32u8 {
+            let kind = resolve_region(active)
+            let original = triple(source, start + 2u64, cr_end)
+            obj_positions.push(original)
+            let p = point(original, kind)
+            out.push_str("v ${p.x} ${p.y} ${p.z}")
+            if had_nl { out.push_byte(10u8) }
+        } else if len >= 3u64 && source[start] == 118u8 && source[start + 1u64] == 110u8
+            && source[start + 2u64] == 32u8 {
+            let kind = resolve_region(active)
+            if kind == .Fixed {
+                copy_line(mut out, source, start, end, had_nl)
+            } else {
+                let sample = if normal_index < obj_positions.len() {
+                    obj_positions[normal_index]
+                } else {
+                    emberclaw.v3(0.32, 0.48, -0.45)
+                }
+                normal_index += 1u64
+                let n = normal(triple(source, start + 3u64, cr_end), sample, kind)
+                out.push_str("vn ${n.x} ${n.y} ${n.z}")
+                if had_nl { out.push_byte(10u8) }
+            }
+        } else {
+            copy_line(mut out, source, start, end, had_nl)
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// True iff every face and texture-coordinate line is byte-identical.
+pub fn topology_preserved(a: [u8], b: [u8]) -> bool {
+    let ia = 0u64
+    let ib = 0u64
+    loop {
+        while ia < a.len && !(a[ia] == 102u8 && ia + 1 < a.len && a[ia + 1] == 32u8)
+            && !(a[ia] == 118u8 && ia + 1 < a.len && a[ia + 1] == 116u8
+                 && ia + 2 < a.len && a[ia + 2] == 32u8) {
+            while ia < a.len && a[ia] != 10u8 { ia += 1 }
+            if ia < a.len { ia += 1 }
+        }
+        while ib < b.len && !(b[ib] == 102u8 && ib + 1 < b.len && b[ib + 1] == 32u8)
+            && !(b[ib] == 118u8 && ib + 1 < b.len && b[ib + 1] == 116u8
+                 && ib + 2 < b.len && b[ib + 2] == 32u8) {
+            while ib < b.len && b[ib] != 10u8 { ib += 1 }
+            if ib < b.len { ib += 1 }
+        }
+        if ia == a.len || ib == b.len { return ia == a.len && ib == b.len }
+        let sa = ia
+        let sb = ib
+        while ia < a.len && a[ia] != 10u8 { ia += 1 }
+        while ib < b.len && b[ib] != 10u8 { ib += 1 }
+        if ia - sa != ib - sb { return false }
+        for j in 0..(ia - sa) {
+            if a[sa + j] != b[sb + j] { return false }
+        }
+        if ia < a.len { ia += 1 }
+        if ib < b.len { ib += 1 }
+    }
+}
