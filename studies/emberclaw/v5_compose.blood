@@ -1,0 +1,355 @@
+/// One-pass V5 family composer. Retains and gently expands the source head mesh.
+namespace emberclaw.v5_compose
+
+priv fn skip_ws(data: [u8], i_in: u64, end: u64) -> u64 {
+    let i = i_in
+    while i < end && (data[i] == 32u8 || data[i] == 9u8) { i += 1 }
+    i
+}
+
+priv fn token_end(data: [u8], i_in: u64, end: u64) -> u64 {
+    let i = i_in
+    while i < end && data[i] != 32u8 && data[i] != 9u8 { i += 1 }
+    i
+}
+
+priv fn obj_vertex(data: [u8], start: u64, end: u64) -> emberclaw.V3 {
+    let a = skip_ws(data, start, end)
+    let b = token_end(data, a, end)
+    let c = skip_ws(data, b, end)
+    let d = token_end(data, c, end)
+    let e = skip_ws(data, d, end)
+    let f = token_end(data, e, end)
+    let x = (std.num.parse_f64(std.text.from_utf8_slice(data[a..b]) ?? "") ?? 0.0).to_f32()
+    let y = (std.num.parse_f64(std.text.from_utf8_slice(data[c..d]) ?? "") ?? 0.0).to_f32()
+    let z = (std.num.parse_f64(std.text.from_utf8_slice(data[e..f]) ?? "") ?? 0.0).to_f32()
+    emberclaw.v3(x, y, z)
+}
+
+priv fn eye_side(name: str, p: emberclaw.V3) -> f32 {
+    if name.ends_with("_r") || name == "pupil_r" { 1.0 }
+    else if name.ends_with("_l") || name == "pupil_l" { -1.0 }
+    else { emberclaw.v5_head.eye_side_for_point(p) }
+}
+
+priv fn ocular_group(name: str) -> bool {
+    name == "eye_iris_r" || name == "eye_iris_l"
+        || name == "pupil_r" || name == "pupil_l" || name == "eyelids"
+}
+
+priv fn count_records(source: [u8], prefix: u8, second: u8) -> u64 {
+    let count = 0u64
+    let i = 0u64
+    while i < source.len {
+        let start = i
+        while i < source.len && source[i] != 10u8 { i += 1 }
+        if i < source.len { i += 1 }
+        if i - start >= 2u64 && source[start] == prefix && source[start + 1u64] == second {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn head_face_count(source: [u8]) -> u64 {
+    let count = 0u64
+    let active = ""
+    let i = 0u64
+    while i < source.len {
+        let start = i
+        while i < source.len && source[i] != 10u8 { i += 1 }
+        let end = i
+        if i < source.len { i += 1 }
+        let cr_end = if end > start && source[end - 1u64] == 13u8 { end - 1u64 } else { end }
+        if cr_end - start >= 2u64 && source[start] == 111u8 && source[start + 1u64] == 32u8 {
+            let a = skip_ws(source, start + 2u64, cr_end)
+            active = std.text.from_utf8_slice(source[a..cr_end]) ?? ""
+        } else if active == "head" && cr_end - start >= 2u64
+            && source[start] == 102u8 && source[start + 1u64] == 32u8 {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn style_code(name: str) -> u8 {
+    if name == "j" || name == "fan" || name == "high" { 2u8 }
+    else if name == "low" { 1u8 }
+    else if name == "hooked" { 3u8 }
+    else if name == "i" { 4u8 }
+    else if name == "i-head" { 5u8 }
+    else if name == "i-head-eyes" { 6u8 }
+    else { 255u8 }
+}
+
+/// Replace the source skull's faces, retain every other piece, then append the
+/// source-derived head sculpt with OBJ-global indexes offset past source data.
+priv fn merge_head(parts: [u8], head: [u8], eye_variant: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(parts.len + head.len + 128u64)
+    let vertex_offset = count_records(parts, 118u8, 32u8)
+    let normal_offset = count_records(parts, 118u8, 110u8)
+    let active = ""
+    let ocular_normal_i = 0u64
+    let ocular_vertex_i = 0u64
+    let i = 0u64
+    while i < parts.len {
+        let start = i
+        while i < parts.len && parts[i] != 10u8 { i += 1 }
+        let end = i
+        if i < parts.len { i += 1 }
+        let cr_end = if end > start && parts[end - 1u64] == 13u8 { end - 1u64 } else { end }
+        let is_obj = cr_end - start >= 2u64 && parts[start] == 111u8 && parts[start + 1u64] == 32u8
+        if is_obj {
+            let a = skip_ws(parts, start + 2u64, cr_end)
+            active = std.text.from_utf8_slice(parts[a..cr_end]) ?? ""
+        }
+        let is_head_face = active == "head" && cr_end - start >= 2u64
+            && parts[start] == 102u8 && parts[start + 1u64] == 32u8
+        let is_vertex = cr_end - start >= 2u64 && parts[start] == 118u8 && parts[start + 1u64] == 32u8
+        let is_normal = cr_end - start >= 3u64 && parts[start] == 118u8 && parts[start + 1u64] == 110u8
+            && parts[start + 2u64] == 32u8
+        if is_obj && active == "head" {
+            ocular_normal_i = 0u64
+            // Keep the original v/vn slots for global references, but do not
+            // expose a second object named head to OBJ importers.
+            out.push_str("o v5_replaced_head_index_reserve\n")
+        } else if is_obj {
+            ocular_normal_i = 0u64
+            ocular_vertex_i = 0u64
+            out.push_bytes(parts[start..i])
+        } else if ocular_group(active) && is_vertex {
+            let p = obj_vertex(parts, start + 2u64, cr_end)
+            let side = if active == "eyelids" {
+                let picked = emberclaw.v5_head.eye_lid_side_for_index(ocular_vertex_i)
+                ocular_vertex_i += 1u64
+                picked
+            } else { eye_side(active, p) }
+            let q = if eye_variant && active == "eyelids" {
+                emberclaw.v5_head.eye_lid_assembly_point(p, side)
+            } else if eye_variant {
+                emberclaw.v5_head.eye_soft_assembly_point(p, side)
+            } else {
+                emberclaw.v5_head.eye_assembly_point(p, side)
+            }
+            out.push_str("v ${q.x} ${q.y} ${q.z}\n")
+        } else if ocular_group(active) && is_normal {
+            let n = obj_vertex(parts, start + 3u64, cr_end)
+            let side = if active == "eyelids" {
+                emberclaw.v5_head.eye_lid_side_for_index(ocular_normal_i)
+            } else { eye_side(active, n) }
+            ocular_normal_i += 1u64
+            let q = if eye_variant && active == "eyelids" {
+                emberclaw.v5_head.eye_lid_assembly_normal(n, side)
+            } else if eye_variant {
+                emberclaw.v5_head.eye_soft_assembly_normal(n, side)
+            } else {
+                emberclaw.v5_head.eye_assembly_normal(n, side)
+            }
+            out.push_str("vn ${q.x} ${q.y} ${q.z}\n")
+        } else if active == "jaw" || active == "teeth_head" || active == "teeth_jaw" {
+            if cr_end - start >= 2u64 && parts[start] == 118u8 && parts[start + 1u64] == 32u8 {
+                let p = obj_vertex(parts, start + 2u64, cr_end)
+                let q = emberclaw.v5_head.deform_muzzle_piece(active, p)
+                out.push_str("v ${q.x} ${q.y} ${q.z}\n")
+            } else if !is_head_face {
+                out.push_bytes(parts[start..i])
+            }
+        } else if !is_head_face {
+            out.push_bytes(parts[start..i])
+        }
+    }
+    if parts.len > 0 && parts[parts.len - 1u64] != 10u8 { out.push_byte(10u8) }
+    out.push_str("o head\n")
+    let hi = 0u64
+    while hi < head.len {
+        let start = hi
+        while hi < head.len && head[hi] != 10u8 { hi += 1 }
+        let end = hi
+        if hi < head.len { hi += 1 }
+        let len = end - start
+        if len >= 2u64 && head[start] == 118u8 && head[start + 1u64] == 32u8 {
+            out.push_bytes(head[start..hi])
+        } else if len >= 3u64 && head[start] == 118u8 && head[start + 1u64] == 110u8
+            && head[start + 2u64] == 32u8 {
+            out.push_bytes(head[start..hi])
+        } else if len >= 2u64 && head[start] == 102u8 && head[start + 1u64] == 32u8 {
+            out.push_str("f")
+            let at = start + 2u64
+            while at < end {
+                let a = skip_ws(head, at, end)
+                if a >= end { break }
+                let b = token_end(head, a, end)
+                let token = std.text.from_utf8_slice(head[a..b]) ?? ""
+                let fields = token.split("/")
+                let vertex = std.num.parse_u64(fields[0]) ?? 0u64
+                let normal = std.num.parse_u64(fields[fields.len() - 1u64]) ?? 0u64
+                out.push_str(" ${vertex + vertex_offset}")
+                if token.contains("//") {
+                    out.push_str("//${normal + normal_offset}")
+                } else {
+                    out.push_str("/${normal + normal_offset}")
+                }
+                at = b
+            }
+            out.push_byte(10u8)
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn run(source: str, out_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    run_style(source, out_dir, 2u8, false, false)
+}
+
+/// Canonical production family: broad four-lane J fan with current V5 anchors.
+pub fn run_j(source: str, out_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    run_style(source, out_dir, 2u8, false, false)
+}
+
+pub fn run_low(source: str, out_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    run_style(source, out_dir, 1u8, false, false)
+}
+
+pub fn run_fan(source: str, out_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    run_style(source, out_dir, 2u8, false, false)
+}
+
+pub fn run_hooked(source: str, out_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    run_style(source, out_dir, 3u8, false, false)
+}
+
+pub fn run_i(source: str, out_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    run_style(source, out_dir, 4u8, false, false)
+}
+
+/// Apply Variant I to the head while retaining the production J wing adaptation.
+pub fn run_head_i(source: str, out_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    run_style(source, out_dir, 2u8, true, false)
+}
+
+/// Keep I's cranium and body, but decouple lid orientation and soften idle gaze.
+pub fn run_head_i_eyes(source: str, out_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    run_style(source, out_dir, 2u8, true, true)
+}
+
+priv fn run_style(source: str, out_dir: str, style: u8, head_i: bool, eye_variant: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if source == std.path.join(out_dir, "emberclaw.obj") {
+        std.sys.Stdio.eprintln("v5 compose: output must not overwrite its source")
+        return 2u8
+    }
+    let made: bool = try {
+        std.sys.Fs.make_dir_all(out_dir)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !made {
+        std.sys.Stdio.eprintln("v5 compose: cannot create ${out_dir}")
+        return 1u8
+    }
+
+    let source_bytes: Vec<u8> = try {
+        std.sys.Fs.read(source)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("v5 compose: cannot read ${source}")
+            return 1u8
+        }
+    }
+
+    let cfg = emberclaw.GridConfig { cell: 0.016, margin: 0.08, smooth_passes: 2u64 }
+    let raw_body: emberclaw.Mesh = try {
+        emberclaw.v5_body(cfg)?
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("v5 compose: body generation failed")
+            return 1u8
+        }
+    }
+    if !emberclaw.mesh_watertight(raw_body) || !emberclaw.mesh_connected(raw_body) {
+        std.sys.Stdio.eprintln("v5 compose: body is not closed and connected")
+        return 1u8
+    }
+    let raw_body_obj = std.bytes.of_str(emberclaw.to_obj(raw_body))
+    let body_path = std.path.join(out_dir, "body.obj")
+    let surface = emberclaw.v5.body_surface(raw_body_obj.view_of())
+    let normals = emberclaw.v5.body_normals(raw_body_obj.view_of())
+    let anchors = emberclaw.v5.default_anchors()
+    let adapted = if style == 2u8 {
+        emberclaw.v5.adapt_bytes_fan(source_bytes.view_of(), anchors, surface.view_of(), normals.view_of())
+    } else if style == 3u8 {
+        emberclaw.v5.adapt_bytes_hooked(source_bytes.view_of(), anchors, surface.view_of(), normals.view_of())
+    } else if style == 4u8 {
+        emberclaw.v5.adapt_bytes_i(source_bytes.view_of(), anchors, surface.view_of(), normals.view_of())
+    } else if style == 1u8 {
+        emberclaw.v5.adapt_bytes_low(source_bytes.view_of(), anchors, surface.view_of(), normals.view_of())
+    } else { emberclaw.v5.adapt_bytes(source_bytes.view_of(), anchors, surface.view_of(), normals.view_of()) }
+    let haunched_parts = emberclaw.v5_haunch.adapt_obj(adapted.view_of())
+    if head_face_count(haunched_parts.view_of()) == 0u64 {
+        std.sys.Stdio.eprintln("v5 compose: source has no o head faces to replace")
+        return 1u8
+    }
+    let haunched_body = emberclaw.v5_haunch.adapt_obj(raw_body_obj.view_of())
+    let body_ok: bool = try {
+        std.sys.Fs.write_atomic(body_path, haunched_body.view_of())?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !body_ok {
+        std.sys.Stdio.eprintln("v5 compose: cannot write ${body_path}")
+        return 1u8
+    }
+    let parts_path = std.path.join(out_dir, "emberclaw.obj")
+    let head: emberclaw.Mesh = try {
+        if head_i {
+            emberclaw.v5_head.mesh_from_obj_i(haunched_parts.view_of())?
+        } else {
+            emberclaw.v5_head.mesh_from_obj(haunched_parts.view_of())?
+        }
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("v5 compose: head generation failed")
+            return 1u8
+        }
+    }
+    let head_obj = std.bytes.of_str(emberclaw.to_obj(head))
+    let merged_parts = merge_head(haunched_parts.view_of(), head_obj.view_of(), eye_variant)
+    let parts_ok: bool = try {
+        std.sys.Fs.write_atomic(parts_path, merged_parts.view_of())?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !parts_ok {
+        std.sys.Stdio.eprintln("v5 compose: cannot write ${parts_path}")
+        return 1u8
+    }
+    std.sys.Stdio.write_out("wrote V5 copper family to ${out_dir}: body.obj and emberclaw.obj with one v5c head (cell=0.016)\n") catch { e => { let _ = e } }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 2u64 && args.len() != 3u64 {
+            std.sys.Stdio.eprintln("usage: blood run emberclaw.v5_compose.main -- V4_FINE/emberclaw.obj OUTPUT_DIR [j|fan|high|low|hooked|i|i-head|i-head-eyes]")
+            return 2u8
+        }
+        let style = if args.len() == 2u64 { 2u8 } else { style_code(args[2]) }
+        if style == 255u8 {
+            std.sys.Stdio.eprintln("v5 compose: unknown style ${args[2]}; use j, low, hooked, i, i-head or i-head-eyes")
+            return 2u8
+        }
+        run_style(args[0], args[1],
+            if style == 5u8 || style == 6u8 { 2u8 } else { style },
+            style == 5u8 || style == 6u8, style == 6u8)
+    }
+}
+
+test "compose defaults and high aliases select the broad J fan" {
+    assert style_code("j") == 2u8
+    assert style_code("fan") == 2u8
+    assert style_code("high") == 2u8
+    assert style_code("low") == 1u8
+    assert style_code("hooked") == 3u8
+    assert style_code("i") == 4u8
+    assert style_code("i-head") == 5u8
+    assert style_code("i-head-eyes") == 6u8
+    assert style_code("unknown") == 255u8
+}
+
