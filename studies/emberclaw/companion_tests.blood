@@ -1,0 +1,443 @@
+namespace emberclaw.companion_tests
+
+priv fn near(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.abs(a - b) <= tol
+}
+
+priv fn near_v3(a: emberclaw.V3, b: emberclaw.V3, tol: f32) -> bool {
+    a.sub(b).length() <= tol
+}
+
+priv fn block(name: str, base: u64, ox: f32, oy: f32, oz: f32) -> str {
+    let s: str = "o ${name}\ng ${name}\nusemtl mat_${name}\ns off\n"
+    s.push("v ${ox} ${oy} ${oz}\n")
+    s.push("v ${ox + 0.1} ${oy} ${oz}\n")
+    s.push("v ${ox} ${oy + 0.08} ${oz + 0.06}\n")
+    for _ in 0..3u64 {
+        s.push("vt 0.0 0.0\n")
+    }
+    for _ in 0..3u64 {
+        s.push("vn 0.0 -0.6 0.8\n")
+    }
+    let a = base
+    let b = base + 1u64
+    let c = base + 2u64
+    s.push("f ${a}/${a}/${a} ${b}/${b}/${b} ${c}/${c}/${c}\n")
+    s
+}
+
+/// Synthetic fixed-parts OBJ covering every policy: plates, the whole head
+/// family (face, eyes, pupils, jaw, teeth, horns, eyelids, head web), and fixed
+/// wing/leg/tail groups. Horns use scientific-notation coordinates on purpose.
+priv fn fixture_obj() -> str {
+    let s: str = "# companion fixture\nmtllib materials.mtl\n"
+    s.push(block("torso_plates", 1u64, 0.10, 0.40, -0.20))
+    s.push(block("neck_plates", 4u64, 0.00, 0.60, 0.50))
+    s.push(block("head", 7u64, 0.00, 1.10, 0.95))
+    s.push(block("eye_iris_r", 10u64, 0.20, 1.15, 1.05))
+    s.push(block("eye_iris_l", 13u64, -0.05, 1.18, 1.00))
+    s.push(block("pupil_r", 16u64, 0.21, 1.16, 1.06))
+    s.push(block("pupil_l", 19u64, -0.04, 1.19, 1.01))
+    s.push(block("jaw", 22u64, 0.05, 0.96, 0.95))
+    s.push(block("teeth_head", 25u64, 0.08, 1.00, 1.02))
+    s.push(block("teeth_jaw", 28u64, 0.08, 0.98, 1.02))
+    s.push("o horns\ng horns\nusemtl horn_keratin\ns off\n")
+    s.push("v -2.0809225e-8 1.20 1.00\nv 0.10 1.25 1.02\nv -2.0e-8 1.30 1.05\n")
+    for _ in 0..3u64 {
+        s.push("vt 0.0 0.0\n")
+    }
+    for _ in 0..3u64 {
+        s.push("vn 0.0 0.0 1.0\n")
+    }
+    s.push("f 31/31/31 32/32/32 33/33/33\n")
+    s.push(block("eyelids", 34u64, 0.18, 1.19, 1.06))
+    s.push(block("head_web", 37u64, 0.08, 1.25, 0.95))
+    s.push(block("thigh_scutes", 40u64, 0.30, 0.60, -0.40))
+    s.push(block("wing_r_bones", 43u64, 0.60, 0.80, -0.30))
+    s.push(block("wing_r_membrane", 46u64, 0.40, 0.70, -0.60))
+    s.push(block("leg_r", 49u64, 0.25, 0.25, -0.40))
+    s.push(block("tail_0", 52u64, 0.00, 0.65, -0.70))
+    s
+}
+
+priv fn parse_vec_line(line: str) -> emberclaw.V3 {
+    let p = line.split(" ")
+    let x: f64 = std.num.parse_f64(p[1]) ?? 0.0
+    let y: f64 = std.num.parse_f64(p[2]) ?? 0.0
+    let z: f64 = std.num.parse_f64(p[3]) ?? 0.0
+    emberclaw.v3(x.to_f32(), y.to_f32(), z.to_f32())
+}
+
+priv fn parse_v_lines(text: str) -> Vec<emberclaw.V3> {
+    let out: Vec<emberclaw.V3> = Vec.new<emberclaw.V3>()
+    for line in text.lines() {
+        if line.starts_with("v ") {
+            out.push(parse_vec_line(line))
+        }
+    }
+    out
+}
+
+priv fn parse_vn_lines(text: str) -> Vec<emberclaw.V3> {
+    let out: Vec<emberclaw.V3> = Vec.new<emberclaw.V3>()
+    for line in text.lines() {
+        if line.starts_with("vn ") {
+            out.push(parse_vec_line(line))
+        }
+    }
+    out
+}
+
+/// Policy name of each `v` line, in file order.
+priv fn v_objects(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let current = ""
+    for line in text.lines() {
+        if line.starts_with("o ") {
+            let parts = line.split(" ")
+            current = parts[1].clone()
+        } else if line.starts_with("v ") {
+            out.push(current.clone())
+        }
+    }
+    out
+}
+
+/// Policy name of each `vn` line, in file order.
+priv fn vn_objects(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let current = ""
+    for line in text.lines() {
+        if line.starts_with("o ") {
+            let parts = line.split(" ")
+            current = parts[1].clone()
+        } else if line.starts_with("vn ") {
+            out.push(current.clone())
+        }
+    }
+    out
+}
+
+/// Index (in the combined `v` list) of the first vertex of `group`.
+priv fn first_v_index(text: str, group: str) -> u64 {
+    let current = ""
+    let idx = 0u64
+    for line in text.lines() {
+        if line.starts_with("o ") {
+            let parts = line.split(" ")
+            current = parts[1].clone()
+        } else if line.starts_with("v ") {
+            if current == group {
+                return idx
+            }
+            idx += 1u64
+        }
+    }
+    999_999u64
+}
+
+priv fn to_text(bytes: Vec<u8>) -> str fails { std.Malformed } {
+    std.text.from_utf8(bytes)?
+}
+
+test "companion_kind classifies head family, plates and fixed groups" {
+    assert emberclaw.companion_kind("torso_plates") == .TorsoPlates
+    assert emberclaw.companion_kind("neck_plates") == .TorsoPlates
+    let rigid: [str; 15] = ["head", "jaw", "horns", "eyelids", "head_web", "sleep_lid_line", "face",
+        "teeth_head", "teeth_jaw", "eye_iris_r", "eye_iris_l", "pupil_r", "pupil_l", "face_detail",
+        "eye_brow"]
+    for name in rigid {
+        assert emberclaw.companion_kind(name) == .HeadRigid
+    }
+    let fixed: [str; 5] = ["thigh_scutes", "leg_r", "leg_claws_r", "tail_0", "unknown_group"]
+    for name in fixed {
+        assert emberclaw.companion_kind(name) == .Fixed
+    }
+    let wings: [str; 8] = ["wing_r_bones", "wing_r_membrane", "wing_leading_web_r", "wing_r_claws",
+        "wing_l_bones", "wing_l_membrane", "wing_leading_web_l", "wing_l_claws"]
+    for name in wings {
+        assert emberclaw.companion_kind(name) == .Wing
+    }
+}
+
+test "wing sculpt and inspired target change only wing vertices, preserve topology and anchor wrists" {
+    let wp = emberclaw.wing_pts(1.0)
+    let mid = wp.wrist.lerp(wp.fingers[1], 0.5)
+    let membrane = mid.add(wp.nrm.mul(0.10))
+    let spar = mid.add(emberclaw.v3(0.0, 0.03, 0.0))
+    let src_text: str = "# alar sculpt fixture\no wing_r_membrane\ng wing_r_membrane\nusemtl wing\ns 1\n"
+    src_text.push("v ${wp.wrist.x} ${wp.wrist.y} ${wp.wrist.z}\n")
+    src_text.push("v ${membrane.x} ${membrane.y} ${membrane.z}\n")
+    src_text.push("v ${spar.x} ${spar.y} ${spar.z}\n")
+    src_text.push("vt 0 0\nvt 1 0\nvt 0 1\n")
+    let fixture_n = membrane.sub(wp.wrist).cross(spar.sub(wp.wrist)).unit()
+    src_text.push("vn ${fixture_n.x} ${fixture_n.y} ${fixture_n.z}\n")
+    src_text.push("vn ${fixture_n.x} ${fixture_n.y} ${fixture_n.z}\n")
+    src_text.push("vn ${fixture_n.x} ${fixture_n.y} ${fixture_n.z}\n")
+    src_text.push("f 1/1/1 2/2/2 3/3/3\no untouched\ng untouched\nv 3 4 5\nv 4 4 5\nv 3 5 5\n")
+    src_text.push("vt 0 0\nvt 1 0\nvt 0 1\nvn 0 0 1\nvn 0 0 1\nvn 0 0 1\nf 4/4/4 5/5/5 6/6/6\n")
+    let src = std.bytes.of_str(src_text)
+    let base_text = to_text(emberclaw.sculpt_wing_bytes(src.view_of()))?
+    let src_lines = src_text.lines()
+    let base_lines = base_text.lines()
+    assert src_lines.len() == base_lines.len()
+    let face_count = 0u64
+    for i in 0..src_lines.len() {
+        if src_lines[i].starts_with("f ") {
+            face_count += 1u64
+            assert src_lines[i] == base_lines[i]
+        }
+        if src_lines[i].starts_with("o ") || src_lines[i].starts_with("g ")
+            || src_lines[i].starts_with("vt ") || src_lines[i].starts_with("usemtl ")
+            || src_lines[i].starts_with("s ") {
+            assert src_lines[i] == base_lines[i]
+        }
+        if src_lines[i] == "v 3 4 5" || src_lines[i] == "v 4 4 5" || src_lines[i] == "v 3 5 5"
+            || src_lines[i] == "vn 0 0 1" {
+            assert src_lines[i] == base_lines[i]
+        }
+    }
+    assert face_count == 2u64
+    let src_v = parse_v_lines(src_text)
+    let base_v = parse_v_lines(base_text)
+    let base_n = parse_vn_lines(base_text)
+    assert src_v.len() == 6u64 && base_v.len() == src_v.len() && base_n.len() == src_v.len()
+    assert near_v3(base_v[0], wp.wrist, 1.0e-7)
+    assert base_v[1].sub(src_v[1]).length() > 0.001
+    assert base_v[1].sub(src_v[1]).length() < 0.006
+    assert base_v[2].sub(src_v[2]).length() > 0.0003
+    let base_face = base_v[1].sub(base_v[0]).cross(base_v[2].sub(base_v[0])).unit()
+    assert base_face.dot(base_n[0]) > 0.9
+    for n in base_n {
+        assert near(n.length(), 1.0, 1.0e-3)
+    }
+
+    let inspired = to_text(emberclaw.companion_bytes(std.bytes.of_str(base_text).view_of(),
+        emberclaw.Pose { breath: 1.0 }))?
+    let inspired_v = parse_v_lines(inspired)
+    assert near_v3(inspired_v[0], wp.wrist, 1.0e-7)
+    assert inspired_v[1].sub(base_v[1]).length() >= 0.004
+    assert inspired_v[1].sub(base_v[1]).length() <= 0.006
+    for i in 3u64..6u64 {
+        assert near_v3(inspired_v[i], base_v[i], 1.0e-7)
+    }
+
+    let guard = to_text(emberclaw.guard_companion_bytes(std.bytes.of_str(base_text).view_of(), .Right))?
+    let guard_v = parse_v_lines(guard)
+    assert near_v3(guard_v[0], wp.wrist, 1.0e-7)
+    assert near_v3(guard_v[1], base_v[1], 1.0e-7)
+    assert near_v3(guard_v[2], base_v[2], 1.0e-7)
+}
+
+test "companion preserves line count, topology, faces, UVs and fixed groups byte-for-byte" {
+    let src_text = fixture_obj()
+    let src = std.bytes.of_str(src_text)
+    let pose = emberclaw.inspired_pose(0.0)
+    let out_text = to_text(emberclaw.companion_bytes(src.view_of(), pose))?
+    let sl = src_text.lines()
+    let ol = out_text.lines()
+    assert sl.len() == ol.len()
+    let current = ""
+    let fixed_lines = 0u64
+    let head_v = 0u64
+    let plate_v = 0u64
+    let faces = 0u64
+    for i in 0..sl.len() {
+        let a = sl[i]
+        let b = ol[i]
+        if a.starts_with("o ") {
+            let parts = a.split(" ")
+            current = parts[1].clone()
+            assert a == b
+        } else if a.starts_with("f ") {
+            faces += 1u64
+            assert a == b
+        } else if a.starts_with("vt ") || a.starts_with("g ") || a.starts_with("usemtl ")
+            || a.starts_with("s ") || a.starts_with("#") || a.starts_with("mtllib ") {
+            assert a == b
+        } else {
+            let kind = emberclaw.companion_kind(current)
+            if kind == .Fixed {
+                fixed_lines += 1u64
+                assert a == b
+            } else if kind == .HeadRigid {
+                if a.starts_with("v ") {
+                    head_v += 1u64
+                } else if a.starts_with("vn ") {
+                    assert a == b
+                }
+            } else if kind == .TorsoPlates {
+                if a.starts_with("v ") {
+                    plate_v += 1u64
+                }
+            }
+        }
+    }
+    assert faces == 18u64
+    assert fixed_lines > 10u64
+    assert head_v > 20u64
+    assert plate_v == 6u64
+}
+
+test "head, eyes, jaw, teeth, horns and eyelids share one rigid pivot translation" {
+    let src_text = fixture_obj()
+    let src = std.bytes.of_str(src_text)
+    let pose = emberclaw.inspired_pose(0.0)
+    let out_text = to_text(emberclaw.companion_bytes(src.view_of(), pose))?
+    let src_v = parse_v_lines(src_text)
+    let out_v = parse_v_lines(out_text)
+    let objs = v_objects(src_text)
+    assert src_v.len() == out_v.len() && objs.len() == src_v.len()
+    let delta = emberclaw.pose_head_delta(pose)
+    assert near(delta.x, 0.0, 1.0e-6)
+    assert near(delta.y, 0.008904, 1.0e-6)
+    assert near(delta.z, 0.016371, 1.0e-6)
+    assert near_v3(delta, emberclaw.pose_head_pivot(pose).sub(emberclaw.HEAD_PIVOT), 1.0e-6)
+
+    for i in 0..src_v.len() {
+        let kind = emberclaw.companion_kind(objs[i])
+        if kind == .HeadRigid {
+            assert near_v3(out_v[i].sub(src_v[i]), delta, 1.0e-5)
+        } else if kind == .TorsoPlates {
+            let want = emberclaw.pose_torso_point(src_v[i], pose)
+            assert near_v3(out_v[i], want, 1.0e-4)
+        } else if kind == .Wing {
+            assert near_v3(out_v[i], emberclaw.wing_breath_point(src_v[i], 1.0, pose.breath), 1.0e-6)
+        } else {
+            assert near_v3(out_v[i], src_v[i], 1.0e-7)
+        }
+    }
+
+    // Eyes, pupils, teeth, eyelids, jaw and horns keep their exact relative supports.
+    let anchors: [str; 8] = ["head", "eye_iris_r", "eye_iris_l", "pupil_r", "pupil_l", "jaw",
+        "teeth_jaw", "eyelids"]
+    let idx: [u64; 8] = [
+        first_v_index(src_text, anchors[0]), first_v_index(src_text, anchors[1]),
+        first_v_index(src_text, anchors[2]), first_v_index(src_text, anchors[3]),
+        first_v_index(src_text, anchors[4]), first_v_index(src_text, anchors[5]),
+        first_v_index(src_text, anchors[6]), first_v_index(src_text, anchors[7]),
+    ]
+    let horn = first_v_index(src_text, "horns")
+    for a in 0..8u64 {
+        assert idx[a] < src_v.len()
+        for b in 0..8u64 {
+            let before = src_v[idx[a]].sub(src_v[idx[b]]).length()
+            let after = out_v[idx[a]].sub(out_v[idx[b]]).length()
+            assert near(before, after, 1.0e-5)
+        }
+        let before = src_v[idx[a]].sub(src_v[horn]).length()
+        let after = out_v[idx[a]].sub(out_v[horn]).length()
+        assert near(before, after, 1.0e-5)
+        // Same translation for every head anchor.
+        assert near_v3(out_v[idx[a]].sub(src_v[idx[a]]).sub(delta), emberclaw.v3(0.0, 0.0, 0.0), 1.0e-5)
+    }
+    // Eye scale (an intra-eye edge) is untouched: rigid, not stretched.
+    let eye = first_v_index(src_text, "eye_iris_r")
+    let before_eye = src_v[eye].sub(src_v[eye + 1u64]).length()
+    let after_eye = out_v[eye].sub(out_v[eye + 1u64]).length()
+    assert near(before_eye, after_eye, 1.0e-6)
+}
+
+test "plates follow pose_torso_point with coherent renormalized normals and preserved winding" {
+    let src_text = fixture_obj()
+    let src = std.bytes.of_str(src_text)
+    let pose = emberclaw.Pose { weight: 0.03, breath: 1.0, chest: 1.04 }
+    let out_text = to_text(emberclaw.companion_bytes(src.view_of(), pose))?
+    let src_v = parse_v_lines(src_text)
+    let out_v = parse_v_lines(out_text)
+    let src_n = parse_vn_lines(src_text)
+    let out_n = parse_vn_lines(out_text)
+    let v_objs = v_objects(src_text)
+    let n_objs = vn_objects(src_text)
+    assert src_n.len() == out_n.len()
+    let scale = emberclaw.pose_torso_scale(pose)
+    assert near(scale.x, 1.04 * 1.016, 1.0e-6)
+    assert near(scale.y, (0.5 + 0.5 * 1.04) * 1.024, 1.0e-6)
+    assert near(scale.z, 1.017, 1.0e-6)
+    let plates_v = 0u64
+    let plates_n = 0u64
+    for i in 0..src_v.len() {
+        let kind = emberclaw.companion_kind(v_objs[i])
+        if kind == .TorsoPlates {
+            plates_v += 1u64
+            assert near_v3(out_v[i], emberclaw.pose_torso_point(src_v[i], pose), 1.0e-4)
+        } else if kind == .HeadRigid {
+            assert near_v3(out_v[i].sub(src_v[i]), emberclaw.pose_head_delta(pose), 1.0e-5)
+        } else if kind == .Wing {
+            assert near_v3(out_v[i], emberclaw.wing_breath_point(src_v[i], 1.0, pose.breath), 1.0e-6)
+        } else {
+            assert near_v3(out_v[i], src_v[i], 1.0e-7)
+        }
+    }
+    for i in 0..src_n.len() {
+        let kind = emberclaw.companion_kind(n_objs[i])
+        if kind == .TorsoPlates {
+            plates_n += 1u64
+            let want = emberclaw.pose_torso_normal(src_n[i], pose)
+            assert near_v3(out_n[i], want, 1.0e-5)
+            assert near(out_n[i].length(), 1.0, 1.0e-3)
+        } else if kind == .Wing {
+            let p = src_v[i]
+            assert near_v3(out_n[i], emberclaw.wing_breath_normal(src_n[i], p, 1.0, pose.breath), 1.0e-5)
+        } else {
+            assert near_v3(out_n[i], src_n[i], 1.0e-7)
+        }
+    }
+    assert plates_v == 6u64 && plates_n == 6u64
+
+    // Winding orientation and normal agreement on both plates triangles.
+    let groups: [str; 2] = ["torso_plates", "neck_plates"]
+    for g in groups {
+        let i0 = first_v_index(src_text, g)
+        let i1 = i0 + 1u64
+        let i2 = i0 + 2u64
+        let fn_before = src_v[i1].sub(src_v[i0]).cross(src_v[i2].sub(src_v[i0]))
+        let fn_after = out_v[i1].sub(out_v[i0]).cross(out_v[i2].sub(out_v[i0]))
+        assert fn_before.dot(fn_after) > 0.0
+        let n0 = emberclaw.pose_torso_normal(src_n[i0], pose)
+        assert fn_after.unit().dot(n0) > 0.99
+    }
+}
+
+test "rest pose keeps companion geometry numerically identical to source" {
+    let src_text = fixture_obj()
+    let src = std.bytes.of_str(src_text)
+    let out_text = to_text(emberclaw.companion_bytes(src.view_of(), emberclaw.rest_pose()))?
+    let sv = parse_v_lines(src_text)
+    let ov = parse_v_lines(out_text)
+    let sn = parse_vn_lines(src_text)
+    let on = parse_vn_lines(out_text)
+    assert sv.len() == ov.len() && sn.len() == on.len()
+    for i in 0..sv.len() {
+        assert near_v3(ov[i], sv[i], 1.0e-6)
+    }
+    for i in 0..sn.len() {
+        assert near_v3(on[i], sn[i], 1.0e-5)
+    }
+    let sl = src_text.lines()
+    let ol = out_text.lines()
+    assert sl.len() == ol.len()
+    for i in 0..sl.len() {
+        if sl[i].starts_with("f ") || sl[i].starts_with("vt ") || sl[i].starts_with("o ") {
+            assert sl[i] == ol[i]
+        }
+    }
+    // Rest pose is the identity: parse-format roundtrip only changes digits.
+    let same_bytes = std.bytes.of_str(out_text)
+    assert same_bytes.len() > 0u64
+}
+
+test "write_companion writes through the filesystem layer" {
+    provide { std.sys.MemFs } {
+        let src_text = fixture_obj()
+        std.sys.Fs.write("emberclaw.obj", std.bytes.of_str(src_text))?
+        let pose = emberclaw.inspired_pose(0.0)
+        emberclaw.write_companion("emberclaw.obj", "emberclaw-inspired.obj", pose)?
+        let out_text = std.sys.Fs.read_text("emberclaw-inspired.obj")?
+        let expected = to_text(emberclaw.companion_bytes(std.bytes.of_str(src_text).view_of(), pose))?
+        assert out_text == expected
+        let sl = src_text.lines()
+        let ol = out_text.lines()
+        assert sl.len() == ol.len()
+    }
+}
