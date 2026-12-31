@@ -1,24 +1,24 @@
 # guard-assets
 
-CLI local en Blood 0.0.26 para validar y sincronizar el render terminado de Guardia.
+CLI local en Blood 0.0.28 para validar y sincronizar el render terminado de Guardia.
 No instala ni publica remotamente y no se ejecuta automáticamente.
 
 ```sh
-~/.blood/bin/blood check tools/guard-assets
-~/.blood/bin/blood test tools/guard-assets --show-output
-~/.blood/bin/blood lint tools/guard-assets
+~/.blood/toolchains/v0.0.28/blood check tools/guard-assets
+~/.blood/toolchains/v0.0.28/blood test tools/guard-assets --show-output
+~/.blood/toolchains/v0.0.28/blood lint tools/guard-assets
 
 # Check solo vídeo, no modifica destinos:
-~/.blood/bin/blood run tools/guard-assets/guard_assets.blood -- \
+~/.blood/toolchains/v0.0.28/blood run tools/guard-assets/guard_assets.blood -- \
   --check --root /ruta/al/draconarium
 
 # Check de vídeo + póster aprobado:
-~/.blood/bin/blood run tools/guard-assets/guard_assets.blood -- \
+~/.blood/toolchains/v0.0.28/blood run tools/guard-assets/guard_assets.blood -- \
   --check --root /ruta/al/draconarium \
   --poster renders/hito-3/baku/copper-v4-fine.png
 
 # Publicación local explícita:
-~/.blood/bin/blood run tools/guard-assets/guard_assets.blood -- \
+~/.blood/toolchains/v0.0.28/blood run tools/guard-assets/guard_assets.blood -- \
   --publish --root /ruta/al/draconarium \
   --source renders/hito-3/baku/guardia-v4-silent.mp4 \
   --poster renders/hito-3/baku/copper-v4-fine.png

@@ -1,6 +1,6 @@
 # Draconarium — Emberclaw en Baku + Cycles (estudio Blood)
 
-Estudio aislado de la prueba de concepto Baku + Blender con **Blood 0.0.26**
+Estudio aislado de la prueba de concepto Baku + Blender con **Blood 0.0.28**
 como único lenguaje de autoría. Renderiza Emberclaw en arcilla gris claro mate
 con iris jade, pupilas negras brillantes, cuernos/uñas marfil, fondo oscuro y
 suelo con sombras, con cámara y luces de estudio equivalentes a
@@ -9,44 +9,49 @@ suelo con sombras, con cámara y luces de estudio equivalentes a
 
 ## Entorno aislado validado
 
-Todo vive bajo `/tmp/opencode/draco-baku`; sin sudo ni configuración global.
+Instalación persistente en `~/.local/share/draconarium/baku-dev-next`; sin sudo
+ni configuración global. Instalación, comprobación y variables de ejecución:
+[`RESTORE.md`](RESTORE.md).
 
 | Componente | Versión | Ruta |
 |---|---|---|
-| Compilador Blood | `0.0.26 (#9278c48e)` | `/tmp/opencode/draco-baku/blood/bin/blood` |
-| CLI Baku (dev) | `0.0.0-dev-145 (4d2e89e 2026-12-29)` | `/tmp/opencode/draco-baku/bin-dev/ba` |
-| Daemon Baku | `0.0.0-dev-145` | `/tmp/opencode/draco-baku/baku-dev/current/bin/ba-daemon` |
-| Blender embebido | `5.3.0` | `/tmp/opencode/draco-baku/baku-dev/current/lib/libba_ffi.so` |
-| Worker Cycles | incluido | `/tmp/opencode/draco-baku/baku-dev/current/lib/cycles/ba-cycles-worker` |
-| SDK Blood de Baku | paquete `baku 0.1.0` (Blood 0.0.26) | `/tmp/opencode/draco-baku/baku-dev/current/bindings/blood/` |
+| Compilador Blood | `0.0.28 (#de7e0ab5)` | `~/.blood/toolchains/v0.0.28/blood` |
+| CLI Baku (dev) | `0.0.0-dev-151 (35e8fd6 2026-12-31)` | `~/.local/share/draconarium/baku-dev-next/bin/ba` |
+| Daemon Baku | `0.0.0-dev-151` | `.../baku-dev/current/bin/ba-daemon` |
+| Worker Cycles | incluido | `.../baku-dev/current/lib/cycles/ba-cycles-worker` |
+| SDK Blood de Baku | paquete `baku 0.1.0` (Blood 0.0.28) | `.../baku-dev/current/bindings/blood/` |
 
 Context7 no tiene documentación indexada de Baku/Blood; se usó el checkout
-oficial `/tmp/opencode/anomaly-repos/baku` (HEAD `b8279f7`), su
-`bindings/blood/` y `ba guide`/`ba describe`. El canal **stable 0.7.5** de Baku
-solo trae autoría Psychoscript/JS (sin `ba run` ni SDK Blood): este estudio usa
-el canal **dev** que sí compila/ejecuta Blood 0.0.26. El Blood por defecto del
-host (`~/.blood`, 0.0.25) no se tocó.
+oficial de Baku, su `bindings/blood/` y `ba guide`/`ba describe`. El canal
+**stable 0.7.5** de Baku solo trae autoría Psychoscript/JS (sin `ba run` ni SDK
+Blood): este estudio usa el canal **dev**, que sí compila/ejecuta Blood.
+
+Baku dev-145 exigía Blood 0.0.26; dev-151 acepta 0.0.28 y fue verificado con las
+escenas de Guardia (cuadro f145, 480×270, 4 spp, byte a byte idéntico). Las
+rutas `/tmp/opencode/draco-baku/...` y Blood 0.0.26 que aparecen más abajo en
+ejemplos de comandos son **históricas** (dev-145); para ejecutar hoy usa las
+variables de `RESTORE.md`.
 
 ### Variables de ejecución
 
 ```sh
-export HOME=/tmp/opencode/draco-baku/home
-export BAKU_RUNTIME_DIR=/tmp/opencode/draco-baku/runtime-dev
-export BAKU_CACHE_DIR=/tmp/opencode/draco-baku/cache
-export BLOOD=/tmp/opencode/draco-baku/blood/bin/blood
-export PATH=/tmp/opencode/draco-baku/bin-dev:/tmp/opencode/draco-baku/blood/bin:$PATH
+ROOT="$HOME/.local/share/draconarium/baku-dev-next"
+BLOOD_DIR="$HOME/.blood/toolchains/v0.0.28"
+export HOME="$ROOT/home"
+export BAKU_PREFIX="$ROOT/baku-dev"
+export BAKU_RUNTIME_DIR="$ROOT/runtime"
+export BAKU_CACHE_DIR="$ROOT/cache"
+export BLOOD_TOOLCHAIN=local
+export BLOOD="$BLOOD_DIR/blood"
+export PATH="$ROOT/bin:$BLOOD_DIR:$PATH"
+export LD_LIBRARY_PATH="$BAKU_PREFIX/current/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 ```
 
-Instalación ya realizada (reproducible, firmada/verificada por los instaladores):
+Instalación (firmada/verificada por el instalador oficial; ver `RESTORE.md`):
 
 ```sh
-mkdir -p /tmp/opencode/draco-baku && cd /tmp/opencode/draco-baku
-cp /home/ma7ito/dev/blood-projects/install.sh ./blood-install.sh
-sh ./blood-install.sh --version 0.0.26 --root /tmp/opencode/draco-baku/blood
-
-curl -fsSL https://anoma.ly/release/baku/cli/stable/install -o baku-install.sh
-BAKU_CHANNEL=dev BAKU_PREFIX=/tmp/opencode/draco-baku/baku-dev \
-  BAKU_INSTALL=/tmp/opencode/draco-baku/bin-dev sh ./baku-install.sh
+BAKU_CHANNEL=dev BAKU_PREFIX="$ROOT/baku-dev" BAKU_INSTALL="$ROOT/bin" \
+  sh ./baku-install.sh
 ```
 
 ## Vía mínima de alimentación OBJ a `ba run` (investigada y validada)
@@ -161,7 +166,7 @@ Argumentos opcionales: `hero`, `body` (vacío `""` lo omite; por defecto
 `save` (ruta `.blend`), `fit` (`true` para reescalar/centrar arbitrarios),
 `height_m` (altura objetivo si `fit=true`, por defecto 1.70 m).
 
-## Respiración opcional por morph (Blood 0.0.26)
+## Respiración opcional por morph (Blood 0.0.28)
 
 `studies/baku/breath.blood` añade una vía opcional de respiración por shape keys
 (`Inspired`) sobre la base unificada (`emberclaw.obj` + `body.obj`) usando como
@@ -392,12 +397,12 @@ SHA-256 idéntico: `4f82faf32c5b78ae3dff01a251c53a244b4dc8fdafff4d581ba71c493bd2
 
 ## Anidamiento de paquetes y compilador raíz
 
-- `studies/baku/package.blood` (`draconarium.studies.baku`, `toolchain: "0.0.26"`)
+- `studies/baku/package.blood` (`draconarium.studies.baku`, `toolchain: "0.0.28"`)
   y `studies/baku/tools/package.blood` (`draconarium.studies.baku.tools`) son
-  paquetes anidados independientes; el `package.blood` raíz de Draconarium
-  (compilador 0.0.25) no se modificó y `~/.blood/toolchains/v0.0.25/blood check`
-  en la raíz sigue dando `ok: check`. `studies/baku/tools` también pasa
-  `blood check` con Blood 0.0.26.
+  paquetes anidados independientes; todos los paquetes del repositorio
+  pinnean Blood 0.0.28. `studies/baku/tools` pasa `blood check` con 0.0.28;
+  los módulos de escena (`baku.*`) solo se validan con `ba run`, porque el SDK
+  `baku` lo aporta Baku y no `blood check` a secas.
 - El script principal se compila con el plugin Blood de `ba run` (el SDK `baku`
   lo aporta Baku); no se añadió ningún asset grande ni dependencia externa al
   repositorio. Los OBJ reales permanecen intactos en `/tmp/opencode/draco-parts`.
@@ -460,15 +465,16 @@ ba run studies/baku/guard_v5.blood --root . --arg mode=preview --arg dry=false \
 CLI del render final del loop (no ejecutar como validación rápida; 360 frames):
 
 ```sh
-ROOT="$HOME/.local/share/draconarium/baku-dev-145"
+ROOT="$HOME/.local/share/draconarium/baku-dev-next"
+BLOOD_DIR="$HOME/.blood/toolchains/v0.0.28"
 ASSETS="$HOME/.local/share/draconarium/lid-study-i-20261230/emberclaw-luna"
 export HOME="$ROOT/home"
 export BAKU_PREFIX="$ROOT/baku-dev"
-export BAKU_RUNTIME_DIR="$ROOT/runtime-dev"
+export BAKU_RUNTIME_DIR="$ROOT/runtime"
 export BAKU_CACHE_DIR="$ROOT/cache"
-export BLOOD="$ROOT/blood/bin/blood"
+export BLOOD="$BLOOD_DIR/blood"
 export BLOOD_TOOLCHAIN=local
-export PATH="$ROOT/bin-dev:$ROOT/blood/bin:$PATH"
+export PATH="$ROOT/bin:$BLOOD_DIR:$PATH"
 ba run studies/baku/guard_v5.blood --root . --arg mode=render --arg dry=false \
   --arg body=/home/ma7ito/.local/share/draconarium/assembly-pre-eyes-20261230/family/body.obj \
   --arg parts="$ASSETS/emberclaw.obj" \
@@ -483,13 +489,15 @@ ba run studies/baku/guard_v5.blood --root . --arg mode=render --arg dry=false \
 Variables de entorno con el SDK persistente de `RESTORE.md`:
 
 ```sh
-ROOT="$HOME/.local/share/draconarium/baku-dev-145"
+ROOT="$HOME/.local/share/draconarium/baku-dev-next"
+BLOOD_DIR="$HOME/.blood/toolchains/v0.0.28"
 export HOME="$ROOT/home"
 export BAKU_PREFIX="$ROOT/baku-dev"
-export BAKU_RUNTIME_DIR="$ROOT/runtime-dev"
+export BAKU_RUNTIME_DIR="$ROOT/runtime"
 export BAKU_CACHE_DIR="$ROOT/cache"
-export BLOOD="$ROOT/blood/bin/blood"
-export PATH="$ROOT/bin-dev:$ROOT/blood/bin:$PATH"
+export BLOOD_TOOLCHAIN=local
+export BLOOD="$BLOOD_DIR/blood"
+export PATH="$ROOT/bin:$BLOOD_DIR:$PATH"
 mkdir -p "$HOME" "$BAKU_RUNTIME_DIR" "$BAKU_CACHE_DIR"
 ```
 

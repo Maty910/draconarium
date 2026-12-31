@@ -20,13 +20,13 @@ integración con Baku.
 
 ## Comandos
 
-`blood` 0.0.26 (añade su `bin` al `PATH`).
+`blood` 0.0.28 (pinneado en `package.blood`; añade `~/.blood/toolchains/v0.0.28` al `PATH`, o usa `blood toolchain install 0.0.28`).
 
 ```sh
 cd /home/ma7ito/dev/blood-projects/draconarium/studies/emberclaw
 blood check
 blood lint
-blood test          # 34 tests: geometría, anatomía, pose/topología, compañero, guard
+blood test --timeout 240  # 106 tests: geometría, anatomía, pose/topología, compañero, guard
 blood build -o /tmp/opencode/emberclaw
 ```
 
@@ -227,7 +227,7 @@ directorio nuevo y pasa explícitamente el OBJ original como fuente de solo lect
 
 ```sh
 cd /home/ma7ito/dev/blood-projects/draconarium/studies/emberclaw
-/tmp/opencode/draco-baku/blood/bin/blood run emberclaw.cli.main -- \
+blood run emberclaw.cli.main -- \
   --cell 0.016 \
   --family-dir /tmp/opencode/draco-v4-fine \
   --source /tmp/opencode/draco-parts/emberclaw.obj

@@ -13,7 +13,7 @@ Draconarium is a Blood package hosting:
 
 ## Build and run
 
-Blood 0.0.25 is expected at `~/.blood/bin/blood` (adjust if yours is on `PATH`):
+Blood 0.0.28 is pinned in `package.blood` and expected from `~/.blood/toolchains/v0.0.28/blood` (adjust if yours is on `PATH`; `blood toolchain install 0.0.28` fetches it). The Baku scene packages under `studies/baku` and `renders/` also pin 0.0.28 and need Baku dev-151 or newer; see `studies/baku/RESTORE.md`:
 
 ```sh
 cd /home/ma7ito/dev/blood-projects/draconarium
