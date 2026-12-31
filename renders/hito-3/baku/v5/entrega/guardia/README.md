@@ -13,4 +13,4 @@ Ejemplo otra familia (usar un dir de PNG nuevo o borrar `frames/png`, o se reuti
 - Escena: `scene/guard_v5_render.blood` = guard_v5 con `skip_verify=true` y render por cuadro `frame-NNNN.png`; `scene/*.blood` son copias de los modulos hermanos de studies/baku (ba exige modulos hermanos en la misma carpeta). Si cambia studies/baku, recopiar.
 - Costo: el setup (~21 min medidos) se paga por tramo, y no hay cuadros hasta que termina; CHUNK pequeno es caro. Si se interrumpe a mitad de un proceso, se pierden los cuadros del tramo en curso que no se hayan escrito (los escritos se conservan).
 - Al completar 1-360: ffmpeg -> guardia-v5-copper.mp4 (H.264 yuv420p, +faststart, sin audio), poster.png (f145), lamina.png, SHA256SUMS.
-- Entorno privado (chmod 700): `~/.local/share/draconarium/baku-dev-145/guard-v5-final/`.
+- Entorno privado (chmod 700): `~/.local/share/draconarium/baku-dev-next/guard-v5-final/`.
