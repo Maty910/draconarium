@@ -1,0 +1,446 @@
+namespace draconarium.sprite_tests
+
+const ESC: str = "\u{1b}"
+
+priv fn bytes_of(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    for b in data {
+        out.push(b)
+    }
+    out
+}
+
+priv fn image_of(width: u64, height: u64, data: [u8]) -> draconarium.sprite.Image {
+    draconarium.sprite.Image { width, height, pixels: bytes_of(data) }
+}
+
+priv fn solid_image(
+    width: u64,
+    height: u64,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+) -> draconarium.sprite.Image {
+    let px: Vec<u8> = Vec.new<u8>()
+    for _ in 0..(width * height) {
+        px.push(r)
+        px.push(g)
+        px.push(b)
+        px.push(a)
+    }
+    draconarium.sprite.Image { width, height, pixels: px }
+}
+
+priv fn grid_of(cols: u64, rows: u64, data: [u8]) -> draconarium.sprite.Grid {
+    draconarium.sprite.Grid { cols, rows, pixels: bytes_of(data) }
+}
+
+priv fn put_chunk(mut out: std.bytes.Bytes, kind: [u8], data: [u8]) {
+    out.push_u32_be(data.len().to_u32())
+    out.push_bytes(kind)
+    out.push_bytes(data)
+    // CRC is not verified by the decoder; zero keeps the fixture compact.
+    out.push_u32_be(0u32)
+}
+
+priv fn png_from_raw(
+    width: u64,
+    height: u64,
+    color_type: u8,
+    raw: [u8],
+) -> Vec<u8> {
+    let idat: Vec<u8> = std.compress.deflate.deflate_zlib(raw)
+    let header: std.bytes.Bytes = std.bytes.Bytes.new()
+    header.push_u32_be(width.to_u32())
+    header.push_u32_be(height.to_u32())
+    header.push_byte(8u8)
+    header.push_byte(color_type)
+    header.push_byte(0u8)
+    header.push_byte(0u8)
+    header.push_byte(0u8)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_bytes([137u8, 80, 78, 71, 13, 10, 26, 10])
+    put_chunk(mut out, b"IHDR", header.view_of())
+    put_chunk(mut out, b"IDAT", idat)
+    put_chunk(mut out, b"IEND", b"")
+    out.into_vec()
+}
+
+priv fn abs64(v: i64) -> i64 {
+    if v < 0 { -v } else { v }
+}
+
+priv fn paeth(a: i64, b: i64, c: i64) -> i64 {
+    let p: i64 = a + b - c
+    let pa: i64 = abs64(p - a)
+    let pb: i64 = abs64(p - b)
+    let pc: i64 = abs64(p - c)
+    if pa <= pb && pa <= pc {
+        a
+    } else if pb <= pc {
+        b
+    } else {
+        c
+    }
+}
+
+priv fn filter_scanline(kind: u8, raw: [u8], prev: [u8], bpp: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    out.push(kind)
+    for x in 0..raw.len() {
+        let a: i64 = if x >= bpp { raw[x - bpp].to_i64() } else { 0 }
+        let b: i64 = if x < prev.len() { prev[x].to_i64() } else { 0 }
+        let c: i64 = if x >= bpp && x < prev.len() { prev[x - bpp].to_i64() } else { 0 }
+        let pred: i64 = match kind {
+            0u8 => 0,
+            1u8 => a,
+            2u8 => b,
+            3u8 => (a + b) / 2,
+            _ => paeth(a, b, c),
+        }
+        out.push((raw[x].to_i64() - pred).to_u8())
+    }
+    out
+}
+
+priv fn encode_png_rows(
+    width: u64,
+    height: u64,
+    color_type: u8,
+    pixels: [u8],
+    kinds: [u8],
+) -> Vec<u8> {
+    let bpp: u64 = match color_type {
+        0u8 => 1,
+        2u8 => 3,
+        4u8 => 2,
+        _ => 4,
+    }
+    let stride: u64 = width * bpp
+    let raw_all: Vec<u8> = Vec.new<u8>()
+    for y in 0..height {
+        let row: [u8] = pixels[y * stride..(y + 1) * stride]
+        let prev: [u8] = if y == 0 {
+            pixels[0..0]
+        } else {
+            pixels[(y - 1) * stride..y * stride]
+        }
+        let filtered: Vec<u8> = filter_scanline(kinds[y], row, prev, bpp)
+        for b in filtered {
+            raw_all.push(b)
+        }
+    }
+    png_from_raw(width, height, color_type, raw_all.view_of())
+}
+
+test "decode_png round-trips RGBA pixels through filters 0-4" {
+    let width: u64 = 4
+    let height: u64 = 5
+    let pixels: [u8; 80] = [
+        10, 20, 30, 255, 200, 100, 50, 255, 40, 50, 60, 255, 70, 80, 90, 255,
+        20, 30, 40, 255, 180, 90, 45, 255, 50, 60, 70, 255, 60, 70, 80, 255,
+        30, 40, 50, 255, 160, 80, 40, 255, 60, 70, 80, 255, 50, 60, 70, 255,
+        40, 50, 60, 255, 140, 70, 35, 255, 70, 80, 90, 255, 40, 50, 60, 255,
+        50, 60, 70, 255, 120, 60, 30, 255, 80, 90, 100, 255, 30, 40, 50, 255,
+    ]
+    let kinds: [u8; 5] = [0, 1, 2, 3, 4]
+    let png: Vec<u8> = encode_png_rows(width, height, 6u8, pixels, kinds)
+    let img: draconarium.sprite.Image = draconarium.sprite.decode_png(png)?
+    assert img.width == 4
+    assert img.height == 5
+    assert img.pixels.len() == 80
+    for i in 0..80u64 {
+        assert img.pixels[i] == pixels[i]
+    }
+}
+
+test "decode_png expands RGB to RGBA" {
+    let pixels: [u8; 6] = [10, 20, 30, 200, 100, 50]
+    let png: Vec<u8> = encode_png_rows(2, 1, 2u8, pixels, [0u8])
+    let img: draconarium.sprite.Image = draconarium.sprite.decode_png(png)?
+    assert img.width == 2 && img.height == 1
+    assert img.pixels.len() == 8
+    assert img.pixels[0] == 10 && img.pixels[1] == 20 && img.pixels[2] == 30 && img.pixels[3] == 255
+    assert img.pixels[4] == 200 && img.pixels[5] == 100 && img.pixels[6] == 50 && img.pixels[7] == 255
+}
+
+test "decode_png rejects invalid, truncated and unsupported input" {
+    let bad: u64 = try {
+        let img = draconarium.sprite.decode_png(b"notapng")?
+        let _ = img
+        0u64
+    } catch {
+        draconarium.sprite.PngError.BadSignature => 1u64,
+        draconarium.sprite.PngError.Unsupported
+        | draconarium.sprite.PngError.Truncated
+        | draconarium.sprite.PngError.BadFilter
+        | draconarium.sprite.PngError.InflateFailed => 2u64,
+    }
+    assert bad == 1
+
+    let pixels: [u8; 16] = [200, 100, 50, 255, 200, 100, 50, 255, 200, 100, 50, 255, 200, 100, 50, 255]
+    let png: Vec<u8> = encode_png_rows(2, 2, 6u8, pixels, [0u8, 0u8])
+    let short: [u8] = png[0..20]
+    let truncated: u64 = try {
+        let img = draconarium.sprite.decode_png(short)?
+        let _ = img
+        0u64
+    } catch {
+        draconarium.sprite.PngError.Truncated => 1u64,
+        draconarium.sprite.PngError.BadSignature
+        | draconarium.sprite.PngError.Unsupported
+        | draconarium.sprite.PngError.BadFilter
+        | draconarium.sprite.PngError.InflateFailed => 2u64,
+    }
+    assert truncated == 1
+
+    let unsupported_png: Vec<u8> = png_from_raw(1, 1, 3u8, [0u8, 1u8])
+    let unsupported: u64 = try {
+        let img = draconarium.sprite.decode_png(unsupported_png)?
+        let _ = img
+        0u64
+    } catch {
+        draconarium.sprite.PngError.Unsupported => 1u64,
+        draconarium.sprite.PngError.BadSignature
+        | draconarium.sprite.PngError.Truncated
+        | draconarium.sprite.PngError.BadFilter
+        | draconarium.sprite.PngError.InflateFailed => 2u64,
+    }
+    assert unsupported == 1
+}
+
+test "is_subject selects warm bright pixels and respects alpha" {
+    assert draconarium.sprite.is_subject(200, 100, 50, 255)
+    assert !draconarium.sprite.is_subject(200, 100, 50, 0)
+    assert !draconarium.sprite.is_subject(10, 12, 16, 255)
+    assert !draconarium.sprite.is_subject(100, 10, 90, 255)
+    assert !draconarium.sprite.is_subject(120, 120, 120, 255)
+    // r - b must be strictly greater than 15, and max channel greater than 30.
+    assert !draconarium.sprite.is_subject(25, 10, 10, 255)
+    assert draconarium.sprite.is_subject(31, 10, 15, 255)
+    assert !draconarium.sprite.is_subject(15, 0, 0, 255)
+}
+
+test "subject_bbox finds the tight subject rectangle" {
+    let img: draconarium.sprite.Image = solid_image(20, 20, 10, 10, 10, 255)
+    for y in 4..14 {
+        for x in 5..15 {
+            let i: u64 = (y * 20 + x) * 4
+            img.pixels[i] = 200u8
+            img.pixels[i + 1] = 100u8
+            img.pixels[i + 2] = 50u8
+            img.pixels[i + 3] = 255u8
+        }
+    }
+    assert draconarium.sprite.subject_bbox(img) == draconarium.sprite.BBox { x0: 5, y0: 4, x1: 15, y1: 14 }
+}
+
+test "trim_bbox adds a 2 percent margin and clamps to image bounds" {
+    let img: draconarium.sprite.Image = solid_image(20, 20, 10, 10, 10, 255)
+    for y in 4..14 {
+        for x in 5..15 {
+            let i: u64 = (y * 20 + x) * 4
+            img.pixels[i] = 200u8
+            img.pixels[i + 1] = 100u8
+            img.pixels[i + 2] = 50u8
+            img.pixels[i + 3] = 255u8
+        }
+    }
+    assert draconarium.sprite.trim_bbox(img) == draconarium.sprite.BBox { x0: 3, y0: 2, x1: 17, y1: 16 }
+
+    let edge: draconarium.sprite.Image = solid_image(4, 4, 10, 10, 10, 255)
+    edge.pixels[0] = 200u8
+    edge.pixels[1] = 100u8
+    edge.pixels[2] = 50u8
+    edge.pixels[3] = 255u8
+    assert draconarium.sprite.subject_bbox(edge) == draconarium.sprite.BBox { x0: 0, y0: 0, x1: 1, y1: 1 }
+    assert draconarium.sprite.trim_bbox(edge) == draconarium.sprite.BBox { x0: 0, y0: 0, x1: 3, y1: 3 }
+}
+
+test "trim_bbox falls back to the full image when nothing is warm" {
+    let dark: draconarium.sprite.Image = solid_image(3, 2, 10, 12, 16, 255)
+    assert draconarium.sprite.subject_bbox(dark) == draconarium.sprite.BBox { x0: 0, y0: 0, x1: 3, y1: 2 }
+    assert draconarium.sprite.trim_bbox(dark) == draconarium.sprite.BBox { x0: 0, y0: 0, x1: 3, y1: 2 }
+
+    let transparent: draconarium.sprite.Image = solid_image(2, 2, 200, 100, 50, 0)
+    assert draconarium.sprite.subject_bbox(transparent) == draconarium.sprite.BBox { x0: 0, y0: 0, x1: 2, y1: 2 }
+}
+
+test "resample averages colors per cell and ignores background" {
+    let pixels: [u8; 32] = [
+        // top row: warm A
+        200, 100, 50, 255, 200, 100, 50, 255, 200, 100, 50, 255, 200, 100, 50, 255,
+        // bottom row: warm B
+        150, 80, 40, 255, 150, 80, 40, 255, 150, 80, 40, 255, 150, 80, 40, 255,
+    ]
+    let img: draconarium.sprite.Image = image_of(4, 2, pixels)
+    let bbox: draconarium.sprite.BBox = draconarium.sprite.BBox { x0: 0, y0: 0, x1: 4, y1: 2 }
+    let grid: draconarium.sprite.Grid = draconarium.sprite.resample(img, bbox, 4, 1)
+    assert grid.cols == 4 && grid.rows == 1
+    assert grid.pixels.len() == 32
+    for x in 0..4u64 {
+        assert grid.at(x, 0) == draconarium.sprite.Rgba { r: 200, g: 100, b: 50, a: 255 }
+        assert grid.at(x, 1) == draconarium.sprite.Rgba { r: 150, g: 80, b: 40, a: 255 }
+    }
+}
+
+test "resample makes background cells transparent" {
+    let pixels: [u8; 32] = [
+        200, 100, 50, 255, 200, 100, 50, 255, 200, 100, 50, 255, 200, 100, 50, 255,
+        10, 10, 10, 255, 10, 10, 10, 255, 10, 10, 10, 255, 10, 10, 10, 255,
+    ]
+    let img: draconarium.sprite.Image = image_of(4, 2, pixels)
+    assert draconarium.sprite.subject_bbox(img) == draconarium.sprite.BBox { x0: 0, y0: 0, x1: 4, y1: 1 }
+    let bbox: draconarium.sprite.BBox = draconarium.sprite.trim_bbox(img)
+    assert bbox == draconarium.sprite.BBox { x0: 0, y0: 0, x1: 4, y1: 2 }
+    let grid: draconarium.sprite.Grid = draconarium.sprite.resample(img, bbox, 4, 1)
+    for x in 0..4u64 {
+        assert grid.at(x, 0).a == 255
+        assert grid.at(x, 1).a == 0
+    }
+}
+
+test "resample fits aspect ratio and centers the subject" {
+    let img: draconarium.sprite.Image = solid_image(1, 4, 200, 100, 50, 255)
+    let bbox: draconarium.sprite.BBox = draconarium.sprite.BBox { x0: 0, y0: 0, x1: 1, y1: 4 }
+    let grid: draconarium.sprite.Grid = draconarium.sprite.resample(img, bbox, 4, 1)
+    for x in 0..4u64 {
+        if x == 1 {
+            assert grid.at(x, 0).a == 255
+            assert grid.at(x, 1).a == 255
+        } else {
+            assert grid.at(x, 0).a == 0
+            assert grid.at(x, 1).a == 0
+        }
+    }
+}
+
+test "resample applies the 15 percent coverage threshold" {
+    let img14: draconarium.sprite.Image = solid_image(10, 10, 10, 10, 10, 255)
+    for i in 0..14u64 {
+        img14.pixels[i * 4] = 200u8
+        img14.pixels[i * 4 + 1] = 100u8
+        img14.pixels[i * 4 + 2] = 50u8
+        img14.pixels[i * 4 + 3] = 255u8
+    }
+    let bbox: draconarium.sprite.BBox = draconarium.sprite.BBox { x0: 0, y0: 0, x1: 10, y1: 10 }
+    let g14: draconarium.sprite.Grid = draconarium.sprite.resample(img14, bbox, 1, 1)
+    assert g14.at(0, 0).a == 0
+    assert g14.at(0, 1).a == 0
+
+    let img15: draconarium.sprite.Image = solid_image(10, 10, 10, 10, 10, 255)
+    for i in 0..15u64 {
+        img15.pixels[i * 4] = 200u8
+        img15.pixels[i * 4 + 1] = 100u8
+        img15.pixels[i * 4 + 2] = 50u8
+        img15.pixels[i * 4 + 3] = 255u8
+    }
+    let g15: draconarium.sprite.Grid = draconarium.sprite.resample(img15, bbox, 1, 1)
+    assert g15.at(0, 0) == draconarium.sprite.Rgba { r: 200, g: 100, b: 50, a: 255 }
+    assert g15.at(0, 1).a == 0
+}
+
+test "encode_grid emits combined fg and bg half blocks" {
+    assert ESC.len() == 1 && ESC.byte(0) == 27u8
+    let grid: draconarium.sprite.Grid = grid_of(1, 1, [
+        255, 0, 0, 255,
+        0, 0, 255, 255,
+    ])
+    let lines: Vec<str> = draconarium.sprite.encode_grid(grid)
+    assert lines.len() == 1
+    assert lines[0] == "${ESC}[38;2;255;0;0m${ESC}[48;2;0;0;255m▀${ESC}[0m"
+}
+
+test "encode_grid uses only fg for one visible half" {
+    let top: draconarium.sprite.Grid = grid_of(1, 1, [
+        255, 0, 0, 255,
+        0, 0, 0, 0,
+    ])
+    assert draconarium.sprite.encode_grid(top)[0]
+        == "${ESC}[38;2;255;0;0m▀${ESC}[0m"
+
+    let bottom: draconarium.sprite.Grid = grid_of(1, 1, [
+        0, 0, 0, 0,
+        0, 0, 255, 255,
+    ])
+    assert draconarium.sprite.encode_grid(bottom)[0]
+        == "${ESC}[38;2;0;0;255m▄${ESC}[0m"
+}
+
+test "encode_grid strips trailing transparent cells and empty rows" {
+    let full: draconarium.sprite.Grid = grid_of(1, 1, [
+        255, 0, 0, 255,
+        0, 0, 255, 255,
+    ])
+    let want: str = draconarium.sprite.encode_grid(full)[0]
+
+    let trailing: draconarium.sprite.Grid = grid_of(2, 1, [
+        255, 0, 0, 255, 0, 0, 0, 0,
+        0, 0, 255, 255, 0, 0, 0, 0,
+    ])
+    assert draconarium.sprite.encode_grid(trailing)[0] == want
+
+    let blank: draconarium.sprite.Grid = grid_of(2, 1, [
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+    ])
+    assert draconarium.sprite.encode_grid(blank)[0].len() == 0
+
+    let two_rows: draconarium.sprite.Grid = grid_of(1, 2, [
+        255, 0, 0, 255,
+        0, 0, 255, 255,
+        0, 0, 0, 0,
+        0, 0, 0, 0,
+    ])
+    let lines: Vec<str> = draconarium.sprite.encode_grid(two_rows)
+    assert lines.len() == 2
+    assert lines[0] == want
+    assert lines[1].len() == 0
+}
+
+test "encode_grid resets background around transparent gaps" {
+    let grid: draconarium.sprite.Grid = grid_of(3, 1, [
+        255, 0, 0, 255, 0, 0, 0, 0, 255, 0, 0, 255,
+        0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 255, 255,
+    ])
+    let lines: Vec<str> = draconarium.sprite.encode_grid(grid)
+    assert lines[0]
+        == "${ESC}[38;2;255;0;0m${ESC}[48;2;0;0;255m▀${ESC}[49m ${ESC}[48;2;0;0;255m▀${ESC}[0m"
+}
+
+test "encode_grid reuses unchanged colors across cells" {
+    let grid: draconarium.sprite.Grid = grid_of(2, 1, [
+        255, 0, 0, 255, 255, 0, 0, 255,
+        0, 0, 255, 255, 0, 0, 255, 255,
+    ])
+    assert draconarium.sprite.encode_grid(grid)[0]
+        == "${ESC}[38;2;255;0;0m${ESC}[48;2;0;0;255m▀▀${ESC}[0m"
+}
+
+test "encode_grid clears stale background when the bottom half disappears" {
+    let grid: draconarium.sprite.Grid = grid_of(2, 1, [
+        255, 0, 0, 255, 0, 255, 0, 255,
+        0, 0, 255, 255, 0, 0, 0, 0,
+    ])
+    assert draconarium.sprite.encode_grid(grid)[0]
+        == "${ESC}[38;2;255;0;0m${ESC}[48;2;0;0;255m▀${ESC}[49m${ESC}[38;2;0;255;0m▀${ESC}[0m"
+}
+
+test "SpriteDoc JSON escapes ESC and round-trips" {
+    let grid: draconarium.sprite.Grid = grid_of(1, 1, [
+        255, 0, 0, 255,
+        0, 0, 255, 255,
+    ])
+    let lines: Vec<str> = draconarium.sprite.encode_grid(grid)
+    let want: str = lines[0].clone()
+    let doc: draconarium.sprite.SpriteDoc = draconarium.sprite.SpriteDoc { cols: 1, rows: 1, lines }
+    let encoded: str = std.json.encode(doc)
+    assert encoded.contains(r#"\u001b"#)
+    assert !encoded.contains(ESC)
+    let decoded: draconarium.sprite.SpriteDoc =
+        std.json.decode<draconarium.sprite.SpriteDoc>(encoded)?
+    assert decoded.cols == 1 && decoded.rows == 1
+    assert decoded.lines.len() == 1
+    assert decoded.lines[0] == want
+}
