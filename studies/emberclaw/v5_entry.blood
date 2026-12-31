@@ -1,0 +1,50 @@
+/// Standalone v5 piece-entry. Reads the v4 piece source and writes only the
+/// requested adapted OBJ; body-surface projection can be supplied by API users.
+namespace emberclaw.v5_entry
+
+pub fn run(source: str, output: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let body_path = "/tmp/opencode/draco-v5c-parts/body.obj"
+    let body: Vec<u8> = try {
+        std.sys.Fs.read(body_path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("v5 parts: cannot read body surface ${body_path}")
+            return 1u8
+        }
+    }
+    let surface = emberclaw.v5.body_surface(body.view_of())
+    let normals = emberclaw.v5.body_normals(body.view_of())
+    let parent = std.path.parent(output) ?? ""
+    let made: bool = if parent.len() == 0 || parent == "." {
+        true
+    } else {
+        try { std.sys.Fs.make_dir_all(parent)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    if !made {
+        std.sys.Stdio.eprintln("v5 parts: cannot create output directory ${parent}")
+        return 1u8
+    }
+    let ok: bool = try {
+        emberclaw.v5.write_adapted(source, output, emberclaw.v5.default_anchors(), surface.view_of(), normals.view_of())?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if ok {
+        std.sys.Stdio.write_out("wrote ${output} (v5 fixed-parts adaptation)\n") catch { e => { let _ = e } }
+        0u8
+    } else {
+        std.sys.Stdio.eprintln("v5 parts: could not adapt ${source} to ${output}")
+        1u8
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() >= 2 {
+            run(args[0], args[1])
+        } else {
+            std.sys.Stdio.eprintln("usage: v5_entry SOURCE.obj OUTPUT.obj")
+            2u8
+        }
+    }
+}
