@@ -1,0 +1,72 @@
+/// Blood-only Wavefront OBJ normalizer for Baku's native OBJ importer.
+///
+/// Baku 0.0.0-dev-145 reads `o` records as separate objects/parts and `usemtl`
+/// records as material slots, while `g` records only name a still-unnamed,
+/// face-less mesh. This tool rewrites every `g <name>` boundary into an
+/// `o <name>` object boundary, leaving vertices, UVs, normals, materials and
+/// faces untouched. Coordinates stay Y-up; Baku converts to Z-up on import.
+///
+/// Build once with Blood 0.0.26:
+///   blood build draconarium.studies.baku.tools.obj_groups.main -o /tmp/opencode/draco-baku/bin/obj-groups
+/// Use:
+///   obj-groups in.obj out.obj
+namespace draconarium.studies.baku.tools.obj_groups
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 2 {
+            std.sys.Stdio.eprintln("usage: obj-groups <in.obj> <out.obj>")
+            return 2u8
+        }
+        let input = try {
+            std.sys.Fs.read_text(args[0])?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("obj-groups: cannot read ${args[0]}")
+                return 1u8
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("obj-groups: input is not UTF-8")
+                return 1u8
+            }
+        }
+        let out = std.bytes.Bytes.new()
+        out.push_str("# normalized by draconarium.studies.baku.tools.obj_groups\n")
+        let lines = input.lines()
+        for line in lines {
+            let t = line.trim()
+            if t.is_empty() {
+                continue
+            }
+            if t.starts_with("g ") || t.starts_with("g\t") {
+                let rest = t[1..].trim()
+                if !rest.is_empty() {
+                    out.push_str("o ")
+                    out.push_str(rest)
+                    out.push_str("\n")
+                }
+                continue
+            }
+            out.push_str(t)
+            out.push_str("\n")
+        }
+        let text = try {
+            out.to_str()?
+        } catch {
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("obj-groups: normalized output is not UTF-8")
+                return 1u8
+            }
+        }
+        try {
+            std.sys.write_text(args[1], text)?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("obj-groups: cannot write ${args[1]}")
+                return 1u8
+            }
+        }
+        0u8
+    }
+}

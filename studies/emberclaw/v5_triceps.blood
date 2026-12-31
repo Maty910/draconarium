@@ -1,0 +1,649 @@
+/// Builds a paired proximal membrane from the posterior upper arm into a real
+/// boundary walk of each fan; first-digit ivory claws are fitted at the seam.
+namespace emberclaw.v5_triceps
+
+priv const ROWS: u64 = 8
+priv const COLS: u64 = 5
+
+@derive(Copy)
+priv struct Edge { a: u64, b: u64 }
+
+priv fn skip_ws(data: [u8], i_in: u64, end: u64) -> u64 {
+    let i = i_in
+    while i < end && (data[i] == 32u8 || data[i] == 9u8) { i += 1 }
+    i
+}
+
+priv fn token_end(data: [u8], i_in: u64, end: u64) -> u64 {
+    let i = i_in
+    while i < end && data[i] != 32u8 && data[i] != 9u8 { i += 1 }
+    i
+}
+
+priv fn line_text(data: [u8], start: u64, end: u64) -> str {
+    std.text.from_utf8_slice(data[start..end]) ?? ""
+}
+
+priv fn triple(data: [u8], start: u64, end: u64) -> emberclaw.V3 {
+    let a = skip_ws(data, start, end)
+    let b = token_end(data, a, end)
+    let c = skip_ws(data, b, end)
+    let d = token_end(data, c, end)
+    let e = skip_ws(data, d, end)
+    let f = token_end(data, e, end)
+    emberclaw.v3(
+        (std.num.parse_f64(line_text(data, a, b)) ?? 0.0).to_f32(),
+        (std.num.parse_f64(line_text(data, c, d)) ?? 0.0).to_f32(),
+        (std.num.parse_f64(line_text(data, e, f)) ?? 0.0).to_f32(),
+    )
+}
+
+priv fn all_points(source: [u8]) -> Vec<emberclaw.V3> {
+    let out: Vec<emberclaw.V3> = Vec.new<emberclaw.V3>()
+    let i = 0u64
+    while i < source.len {
+        let start = i
+        while i < source.len && source[i] != 10u8 { i += 1 }
+        let end = i
+        if i < source.len { i += 1 }
+        if end - start >= 2u64 && source[start] == 118u8 && source[start + 1u64] == 32u8 {
+            out.push(triple(source, start + 2u64, end))
+        }
+    }
+    out
+}
+
+priv fn object_points(source: [u8], wanted: str) -> Vec<emberclaw.V3> {
+    let out: Vec<emberclaw.V3> = []
+    let active = ""
+    let i = 0u64
+    while i < source.len {
+        let start = i
+        while i < source.len && source[i] != 10u8 { i += 1u64 }
+        let end = i
+        if i < source.len { i += 1u64 }
+        if end - start >= 2u64 && source[start] == 111u8 && source[start + 1u64] == 32u8 {
+            active = line_text(source, skip_ws(source, start + 2u64, end), end)
+        } else if active == wanted && end - start >= 2u64
+            && source[start] == 118u8 && source[start + 1u64] == 32u8 {
+            out.push(triple(source, start + 2u64, end))
+        }
+    }
+    out
+}
+
+priv fn posterior(side: f32) -> emberclaw.V3 {
+    emberclaw.v3(side * 0.82, 0.0, -0.57).unit()
+}
+
+priv fn face_index(data: [u8], start: u64, end: u64) -> u64 {
+    let slash = start
+    while slash < end && data[slash] != 47u8 { slash += 1u64 }
+    (std.num.parse_u64(line_text(data, start, slash)) ?? 0u64) - 1u64
+}
+
+priv fn edge_key(a: u64, b: u64) -> u64 {
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    lo * 4294967296u64 + hi
+}
+
+priv fn add_edge(mut counts: Map<u64, u32>, a: u64, b: u64) {
+    let key = edge_key(a, b)
+    counts.insert(key, (counts.lookup(key) ?? 0u32) + 1u32)
+}
+
+priv fn edge_points(key: u64) -> Edge {
+    Edge { a: key / 4294967296u64, b: key % 4294967296u64 }
+}
+
+priv fn adapted_tip(side: f32) -> emberclaw.V3 {
+    let anchors = emberclaw.v5_wing_pts(side)
+    emberclaw.v5.wing_point_fan(anchors.fingers[0], side, emberclaw.v5.default_anchors())
+}
+
+priv fn claw_contact(source: [u8], side: f32) -> emberclaw.V3 {
+    let target = adapted_tip(side)
+    let wanted = if side > 0.0 { "wing_r_claws" } else { "wing_l_claws" }
+    let active = ""
+    let best = target
+    let best_distance = 1.0e9f32
+    let i = 0u64
+    while i < source.len {
+        let start = i
+        while i < source.len && source[i] != 10u8 { i += 1u64 }
+        let end = i
+        if i < source.len { i += 1u64 }
+        if end - start >= 2u64 && source[start] == 111u8 && source[start + 1u64] == 32u8 {
+            active = line_text(source, skip_ws(source, start + 2u64, end), end)
+        } else if active == wanted && end - start >= 2u64
+            && source[start] == 118u8 && source[start + 1u64] == 32u8 {
+            let p = triple(source, start + 2u64, end)
+            let distance = p.sub(target).length()
+            if distance < best_distance { best = p; best_distance = distance }
+        }
+    }
+    if best_distance < 0.05 { best } else { target }
+}
+
+priv fn boundary_path(source: [u8], wanted: str, vertices: [emberclaw.V3],
+                      side: f32) -> Vec<u64> {
+    let counts: Map<u64, u32> = Map.new<u64, u32>()
+    let active: str = ""
+    let vertex_index = 0u64
+    let i = 0u64
+    while i < source.len {
+        let start = i
+        while i < source.len && source[i] != 10u8 { i += 1 }
+        let end = i
+        if i < source.len { i += 1 }
+        if end - start >= 2u64 && source[start] == 111u8 && source[start + 1u64] == 32u8 {
+            active = line_text(source, skip_ws(source, start + 2u64, end), end)
+        } else if end - start >= 2u64 && source[start] == 118u8 && source[start + 1u64] == 32u8 {
+            vertex_index += 1u64
+        } else if active == wanted && end - start >= 2u64
+            && source[start] == 102u8 && source[start + 1u64] == 32u8 {
+            let ids: Vec<u64> = []
+            let cursor = start + 2u64
+            while cursor < end {
+                let a = skip_ws(source, cursor, end)
+                if a >= end { break }
+                let b = token_end(source, a, end)
+                ids.push(face_index(source, a, b))
+                cursor = b
+            }
+            if ids.len() >= 3u64 {
+                let first = ids[0]
+                let previous = ids[1]
+                for n in 2u64..ids.len() {
+                    let next = ids[n]
+                    add_edge(mut counts, first, previous)
+                    add_edge(mut counts, previous, next)
+                    add_edge(mut counts, next, first)
+                    previous = next
+                }
+            }
+        }
+    }
+    let boundary: Vec<Edge> = []
+    for key in counts.keys_view() {
+        if counts.lookup(key) == .Some(1u32) { boundary.push(edge_points(key)) }
+    }
+    if boundary.len() == 0 { return [] }
+
+    let anchors = emberclaw.v5_wing_pts(side)
+    let tip = claw_contact(source, side)
+    let start = boundary[0].a
+    let best_start = 1.0e9f32
+    for edge in boundary {
+        for vertex in [edge.a, edge.b] {
+            if vertex < vertices.len() {
+                let distance = vertices[vertex].sub(tip).length()
+                if distance < best_start { start = vertex; best_start = distance }
+            }
+        }
+    }
+    if best_start > 0.05 { return [] }
+
+    let parents: Map<u64, u64> = Map.new<u64, u64>()
+    let queue: Vec<u64> = []
+    parents.insert(start, start)
+    queue.push(start)
+    let cursor = 0u64
+    while cursor < queue.len() {
+        let current = queue[cursor]
+        cursor += 1u64
+        for edge in boundary {
+            let next = if edge.a == current { edge.b }
+                else if edge.b == current { edge.a } else { current }
+            if next != current && !parents.contains(next) {
+                parents.insert(next, current)
+                queue.push(next)
+            }
+        }
+    }
+    let goal = start
+    let best_goal = 1.0e9f32
+    for vertex in parents.keys_view() {
+        let distance = vertices[vertex].sub(anchors.wrist).length()
+        if distance < best_goal { goal = vertex; best_goal = distance }
+    }
+    let reverse: Vec<u64> = []
+    let node = goal
+    reverse.push(node)
+    while node != start {
+        node = parents.lookup(node) ?? start
+        reverse.push(node)
+    }
+    let out: Vec<u64> = []
+    for n in 0..reverse.len() {
+        out.push(reverse[reverse.len() - 1u64 - n])
+    }
+    out
+}
+
+priv fn nearest(points: [emberclaw.V3], query: emberclaw.V3) -> emberclaw.V3 {
+    if points.len() == 0 { return query }
+    let best = points[0]
+    let distance_sq = best.sub(query).dot(best.sub(query))
+    for point in points {
+        let delta = point.sub(query)
+        let next = delta.dot(delta)
+        if next < distance_sq {
+            distance_sq = next
+            best = point
+        }
+    }
+    best
+}
+
+priv fn arm_surface(body: [emberclaw.V3], center: emberclaw.V3, side: f32) -> emberclaw.V3 {
+    // The probe only selects the posterior side; the returned coordinate is an
+    // actual vertex of the current compact arm surface, so its authored radius
+    // follows the anatomy rather than a duplicated radius table.
+    nearest(body, center.add(posterior(side).mul(0.10)))
+}
+
+priv fn lerp(a: emberclaw.V3, b: emberclaw.V3, t: f32) -> emberclaw.V3 {
+    a.mul(1.0 - t).add(b.mul(t))
+}
+
+priv fn adjusted_boundary(vertices: [emberclaw.V3], path: [u64],
+                          contact: emberclaw.V3) -> Vec<emberclaw.V3> {
+    let out: Vec<emberclaw.V3> = []
+    if path.len() == 0 { return out }
+    let delta = contact.sub(vertices[path[0]])
+    for row in 0..path.len() {
+        let falloff = if row < 4u64 {
+            let t = row.to_f32() / 3.0
+            let smooth = t * t * (3.0 - 2.0 * t)
+            1.0 - smooth
+        } else { 0.0 }
+        out.push(vertices[path[row]].add(delta.mul(falloff)))
+    }
+    out
+}
+
+priv fn fitted_claw_point(p: emberclaw.V3, side: f32,
+                          membrane: [emberclaw.V3]) -> emberclaw.V3 {
+    let tip = adapted_tip(side)
+    if p.sub(tip).length() > 0.25 || membrane.len() == 0 { return p }
+    let target = nearest(membrane, p)
+    let distance = target.sub(p).length()
+    if distance <= 0.008 { return p }
+    let t = std.num.clamp<f32>((distance - 0.008) / 0.037, 0.0, 1.0)
+    let smooth = t * t * (3.0 - 2.0 * t)
+    lerp(p, target, 0.90 * smooth)
+}
+
+/// The first grid edge samples the actual compact arm surface. The opposite
+/// edge follows sampled vertices from the first digit toward the fixed carpus.
+pub fn root_grid(body: [emberclaw.V3], boundary: [emberclaw.V3], side: f32) -> Vec<emberclaw.V3> {
+    let anchors = emberclaw.v5_wing_pts(side)
+    let axis = anchors.elbow.sub(anchors.shoulder)
+    let out: Vec<emberclaw.V3> = Vec.with_capacity<emberclaw.V3>(boundary.len() * COLS)
+    if boundary.len() < 2u64 { return out }
+    for row in 0..boundary.len() {
+        let raw_t = row.to_f32() / (boundary.len() - 1u64).to_f32()
+        let t = 0.38 + 0.62 * raw_t
+        let center = anchors.shoulder.add(axis.mul(t))
+        let root = arm_surface(body, center, side)
+        let outer = boundary[row]
+        for column in 0..COLS {
+            let u = column.to_f32() / (COLS - 1u64).to_f32()
+            let fold = 0.010 * std.f32.sin(3.14159265 * u) * std.f32.sin(3.14159265 * t)
+            out.push(lerp(root, outer, u).add(emberclaw.v3(side * fold, fold * 0.30, 0.0)))
+        }
+    }
+    out
+}
+
+priv fn emit_vertices(mut out: std.bytes.Bytes, points: [emberclaw.V3]) {
+    let rows = points.len() / COLS
+    for row in 0..rows {
+        for column in 0..(COLS - 1u64) {
+            let p = points[row * COLS + column]
+            out.push_str("v ${p.x} ${p.y} ${p.z}\n")
+        }
+    }
+}
+
+priv fn mapped_boundary(old_index: u64, after_r: u64, count_r: u64,
+                        after_l: u64, count_l: u64) -> u64 {
+    let original = old_index + 1u64
+    original
+        + (if count_r > 0u64 && original > after_r { count_r } else { 0u64 })
+        + (if count_l > 0u64 && original > after_l { count_l } else { 0u64 })
+}
+
+priv fn grid_index(points: [emberclaw.V3], boundary: [u64], base: u64,
+                   row: u64, column: u64, after_r: u64, count_r: u64,
+                   after_l: u64, count_l: u64) -> u64 {
+    if column == COLS - 1u64 {
+        mapped_boundary(boundary[row], after_r, count_r, after_l, count_l)
+    } else {
+        base + row * (COLS - 1u64) + column
+    }
+}
+
+/// Emits one grid triangle with a single, grid-consistent winding. `flip` is
+/// decided once per strip (see `strip_flip`) so adjacent triangles never
+/// disagree; degenerate triangles are kept so the strip has no topological holes.
+priv fn emit_tri(mut out: std.bytes.Bytes, flip: bool,
+                 global_a: u64, global_b: u64, global_c: u64) {
+    if !flip {
+        out.push_str("f ${global_a} ${global_b} ${global_c}\n")
+    } else {
+        out.push_str("f ${global_a} ${global_c} ${global_b}\n")
+    }
+}
+
+/// Area-weighted vote of the grid winding against the lateral outward axis.
+priv fn strip_flip(points: [emberclaw.V3], rows: u64, side: f32) -> bool {
+    let total = 0.0f32
+    for row in 0..(rows - 1u64) {
+        for column in 0..(COLS - 1u64) {
+            let a = points[row * COLS + column]
+            let b = points[(row + 1u64) * COLS + column]
+            let c = points[(row + 1u64) * COLS + column + 1u64]
+            let d = points[row * COLS + column + 1u64]
+            total += b.sub(a).cross(c.sub(a)).x * side + c.sub(a).cross(d.sub(a)).x * side
+        }
+    }
+    total < 0.0
+}
+
+priv fn emit_faces(mut out: std.bytes.Bytes, points: [emberclaw.V3], boundary: [u64],
+                   base: u64, after_r: u64, count_r: u64,
+                   after_l: u64, count_l: u64, side: f32) {
+    let rows = boundary.len()
+    let flip = strip_flip(points, rows, side)
+    out.push_str("s 1\n")
+    for row in 0..(rows - 1u64) {
+        for column in 0..(COLS - 1u64) {
+            let a = grid_index(points, boundary, base, row, column, after_r, count_r, after_l, count_l)
+            let b = grid_index(points, boundary, base, row + 1u64, column, after_r, count_r, after_l, count_l)
+            let c = grid_index(points, boundary, base, row + 1u64, column + 1u64, after_r, count_r, after_l, count_l)
+            let d = grid_index(points, boundary, base, row, column + 1u64, after_r, count_r, after_l, count_l)
+            emit_tri(mut out, flip, a, b, c)
+            emit_tri(mut out, flip, a, c, d)
+        }
+    }
+}
+
+priv fn shifted_token(token: str, after_r: u64, count_r: u64, after_l: u64,
+                      count_l: u64, current_vertex_count: u64) -> str {
+    let fields = token.split("/")
+    if fields.len() == 0 { return token.clone() }
+    let raw = fields[0]
+    let original = if raw.starts_with("-") {
+        let relative = std.num.parse_i64(raw) ?? 0i64
+        (current_vertex_count.to_i64() + relative + 1i64).to_u64()
+    } else {
+        std.num.parse_u64(raw) ?? 0u64
+    }
+    let index = original
+        + (if count_r > 0u64 && original > after_r { count_r } else { 0u64 })
+        + (if count_l > 0u64 && original > after_l { count_l } else { 0u64 })
+    if fields.len() == 1 { return "${index}" }
+    if fields.len() == 2 { return "${index}/${fields[1]}" }
+    "${index}/${fields[1]}/${fields[2]}"
+}
+
+priv fn emit_shifted_face(mut out: std.bytes.Bytes, source: [u8], start: u64,
+                          end: u64, after_r: u64, count_r: u64, after_l: u64,
+                          count_l: u64, current_vertex_count: u64, newline: bool) {
+    out.push_str("f")
+    let cursor = start + 1u64
+    while cursor < end {
+        let a = skip_ws(source, cursor, end)
+        if a >= end { break }
+        let b = token_end(source, a, end)
+        out.push_str(" ${shifted_token(line_text(source, a, b), after_r, count_r,
+            after_l, count_l, current_vertex_count)}")
+        cursor = b
+    }
+    if newline { out.push_byte(10u8) }
+}
+
+/// Inserts the paired proximal grids into existing membrane objects. No object
+/// names or groups are added, so the 32-group contract and existing morph routing
+/// remain unchanged. Vertex indices after each insertion are rewritten in-place.
+pub fn append(source: [u8], body_obj: [u8]) -> Vec<u8> {
+    let body = all_points(body_obj)
+    let source_vertices = all_points(source)
+    let membrane_points_r = object_points(source, "wing_r_membrane")
+    let membrane_points_l = object_points(source, "wing_l_membrane")
+    let boundary_r = boundary_path(source, "wing_r_membrane", source_vertices.view_of(), 1.0)
+    let boundary_l = boundary_path(source, "wing_l_membrane", source_vertices.view_of(), -1.0)
+    if boundary_r.len() < 2u64 || boundary_l.len() < 2u64 { return [] }
+    let membrane_r = adjusted_boundary(source_vertices.view_of(), boundary_r.view_of(),
+        claw_contact(source, 1.0))
+    let membrane_l = adjusted_boundary(source_vertices.view_of(), boundary_l.view_of(),
+        claw_contact(source, -1.0))
+    let root_r = root_grid(body.view_of(), membrane_r.view_of(), 1.0)
+    let root_l = root_grid(body.view_of(), membrane_l.view_of(), -1.0)
+    let out = std.bytes.Bytes.with_capacity(source.len + 12000u64)
+    let active: str = ""
+    let inserted_count = 0u64
+    let after_r = 0u64
+    let after_l = 0u64
+    let old_vertices = 0u64
+    let base_r = 0u64
+    let base_l = 0u64
+    let inserted_r = false
+    let inserted_l = false
+    let i = 0u64
+    while i < source.len {
+        let start = i
+        while i < source.len && source[i] != 10u8 { i += 1 }
+        let end = i
+        let newline = i < source.len
+        if newline { i += 1 }
+        let is_object = end - start >= 2u64 && source[start] == 111u8 && source[start + 1u64] == 32u8
+        let next_name = if is_object {
+            let a = skip_ws(source, start + 2u64, end)
+            line_text(source, a, end)
+        } else { "" }
+        if is_object && active == "wing_r_membrane" && next_name != active {
+            if inserted_r {
+                emit_faces(mut out, root_r.view_of(), boundary_r.view_of(), base_r,
+                    after_r, root_r.len() / COLS * (COLS - 1u64),
+                    after_l, 0u64, 1.0)
+            }
+        }
+        if is_object && active == "wing_l_membrane" && next_name != active {
+            if inserted_l {
+                emit_faces(mut out, root_l.view_of(), boundary_l.view_of(), base_l,
+                    after_r, root_r.len() / COLS * (COLS - 1u64),
+                    after_l, root_l.len() / COLS * (COLS - 1u64), -1.0)
+            }
+        }
+        if is_object && next_name == "wing_r_membrane" && !inserted_r {
+            after_r = old_vertices
+            base_r = old_vertices + inserted_count + 1u64
+            emit_vertices(mut out, root_r.view_of())
+            inserted_count += root_r.len() / COLS * (COLS - 1u64)
+            inserted_r = true
+        }
+        if is_object && next_name == "wing_l_membrane" && !inserted_l {
+            after_l = old_vertices
+            base_l = old_vertices + inserted_count + 1u64
+            emit_vertices(mut out, root_l.view_of())
+            inserted_count += root_l.len() / COLS * (COLS - 1u64)
+            inserted_l = true
+        }
+        if is_object { active = next_name }
+        if end - start >= 2u64 && source[start] == 118u8 && source[start + 1u64] == 32u8 {
+            let adjusted = false
+            if active == "wing_r_claws" {
+                let p = triple(source, start + 2u64, end)
+                let q = fitted_claw_point(p, 1.0, membrane_points_r.view_of())
+                if q.sub(p).length() > 0.000001 {
+                    out.push_str("v ${q.x} ${q.y} ${q.z}")
+                    if newline { out.push_byte(10u8) }
+                    old_vertices += 1u64
+                    continue
+                }
+            } else if active == "wing_l_claws" {
+                let p = triple(source, start + 2u64, end)
+                let q = fitted_claw_point(p, -1.0, membrane_points_l.view_of())
+                if q.sub(p).length() > 0.000001 {
+                    out.push_str("v ${q.x} ${q.y} ${q.z}")
+                    if newline { out.push_byte(10u8) }
+                    old_vertices += 1u64
+                    continue
+                }
+            }
+            if active == "wing_r_membrane" {
+                for row in 0..4u64 {
+                    if row < boundary_r.len() && old_vertices == boundary_r[row] {
+                        let p = membrane_r[row]
+                        out.push_str("v ${p.x} ${p.y} ${p.z}")
+                        adjusted = true
+                    }
+                }
+            } else if active == "wing_l_membrane" {
+                for row in 0..4u64 {
+                    if row < boundary_l.len() && old_vertices == boundary_l[row] {
+                        let p = membrane_l[row]
+                        out.push_str("v ${p.x} ${p.y} ${p.z}")
+                        adjusted = true
+                    }
+                }
+            }
+            if adjusted {
+                if newline { out.push_byte(10u8) }
+                old_vertices += 1u64
+                continue
+            }
+            old_vertices += 1
+        }
+        if end - start >= 2u64 && source[start] == 102u8 && source[start + 1u64] == 32u8 && inserted_count > 0u64 {
+            emit_shifted_face(mut out, source, start, end, after_r,
+                root_r.len() / COLS * (COLS - 1u64),
+                after_l, if inserted_l { root_l.len() / COLS * (COLS - 1u64) } else { 0u64 },
+                old_vertices, newline)
+        } else {
+            out.push_bytes(source[start..end])
+            if newline { out.push_byte(10u8) }
+        }
+    }
+    if active == "wing_r_membrane" && inserted_r {
+        emit_faces(mut out, root_r.view_of(), boundary_r.view_of(), base_r,
+            after_r, root_r.len() / COLS * (COLS - 1u64), after_l, 0u64, 1.0)
+    }
+    if active == "wing_l_membrane" && inserted_l {
+        emit_faces(mut out, root_l.view_of(), boundary_l.view_of(), base_l,
+            after_r, root_r.len() / COLS * (COLS - 1u64),
+            after_l, root_l.len() / COLS * (COLS - 1u64), -1.0)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "triceps seam follows real membrane boundary edges into both first digits" {
+    let anchors_r = emberclaw.v5_wing_pts(1.0)
+    let anchors_l = emberclaw.v5_wing_pts(-1.0)
+    let tip_r = adapted_tip(1.0)
+    let tip_l = adapted_tip(-1.0)
+    let claw_r = tip_r.add(emberclaw.v3(0.003, 0.0, 0.0))
+    let claw_l = tip_l.add(emberclaw.v3(-0.003, 0.0, 0.0))
+    let out = std.bytes.Bytes.new()
+    out.push_str("o wing_r_claws\n")
+    out.push_str("v ${claw_r.x} ${claw_r.y} ${claw_r.z}\n")
+    out.push_str("o wing_l_claws\n")
+    out.push_str("v ${claw_l.x} ${claw_l.y} ${claw_l.z}\n")
+    out.push_str("o wing_r_membrane\n")
+    out.push_str("v ${tip_r.x} ${tip_r.y} ${tip_r.z}\n")
+    out.push_str("v ${anchors_r.wrist.x} ${anchors_r.wrist.y} ${anchors_r.wrist.z}\n")
+    out.push_str("v ${tip_r.x + 0.02} ${tip_r.y + 0.01} ${tip_r.z - 0.01}\n")
+    out.push_str("f 3 4 5\no wing_l_membrane\n")
+    out.push_str("v ${tip_l.x} ${tip_l.y} ${tip_l.z}\n")
+    out.push_str("v ${anchors_l.wrist.x} ${anchors_l.wrist.y} ${anchors_l.wrist.z}\n")
+    out.push_str("v ${tip_l.x - 0.02} ${tip_l.y + 0.01} ${tip_l.z - 0.01}\n")
+    out.push_str("f 6 7 8\n")
+    let source = std.bytes.Bytes.into_vec(move out)
+    let vertices = all_points(source.view_of())
+    let right = boundary_path(source.view_of(), "wing_r_membrane", vertices.view_of(), 1.0)
+    let left = boundary_path(source.view_of(), "wing_l_membrane", vertices.view_of(), -1.0)
+    assert claw_contact(source.view_of(), 1.0).sub(claw_r).length() < 0.000001
+    assert claw_contact(source.view_of(), -1.0).sub(claw_l).length() < 0.000001
+    assert right.len() == 2u64 && right[0] == 2u64 && right[1] == 3u64
+    assert left.len() == 2u64 && left[0] == 5u64 && left[1] == 6u64
+}
+
+test "upper ivory claw eases toward membrane without changing its attached root" {
+    let tip = adapted_tip(1.0)
+    let surface: [emberclaw.V3; 1] = [tip]
+    let attached = tip.add(emberclaw.v3(0.004, 0.0, 0.0))
+    let floating = tip.add(emberclaw.v3(0.0, 0.0, -0.03))
+    let held = fitted_claw_point(attached, 1.0, surface)
+    let fitted = fitted_claw_point(floating, 1.0, surface)
+    assert held.sub(attached).length() < 0.000001
+    assert fitted.sub(floating).length() > 0.0
+    assert fitted.sub(tip).length() < floating.sub(tip).length()
+}
+
+test "triceps root grids contact the compact arm and have outward normals on both sides" {
+    let right_anchors = emberclaw.v5_wing_pts(1.0)
+    let left_anchors = emberclaw.v5_wing_pts(-1.0)
+    let body: Vec<emberclaw.V3> = []
+    let membrane_r: Vec<emberclaw.V3> = []
+    let membrane_l: Vec<emberclaw.V3> = []
+    for row in 0..(ROWS + 1u64) {
+        let t = 0.38 + 0.62 * row.to_f32() / ROWS.to_f32()
+        let center_r = lerp(right_anchors.shoulder, right_anchors.elbow, t)
+        let center_l = lerp(left_anchors.shoulder, left_anchors.elbow, t)
+        let root_r = center_r.add(posterior(1.0).mul(0.10))
+        let root_l = center_l.add(posterior(-1.0).mul(0.10))
+        body.push(root_r)
+        body.push(root_l)
+        membrane_r.push(root_r.add(emberclaw.v3(0.10, -0.08, -0.12)))
+        membrane_l.push(root_l.add(emberclaw.v3(-0.10, -0.08, -0.12)))
+    }
+    let right = root_grid(body.view_of(), membrane_r.view_of(), 1.0)
+    let left = root_grid(body.view_of(), membrane_l.view_of(), -1.0)
+    assert right.len() == 45 && left.len() == 45
+    let root_t = 0.38
+    let root_r = lerp(right_anchors.shoulder, right_anchors.elbow, root_t)
+    let root_l = lerp(left_anchors.shoulder, left_anchors.elbow, root_t)
+    assert right[0].sub(nearest(body, root_r)).length() < 0.000001
+    assert left[0].sub(nearest(body, root_l)).length() < 0.000001
+    let controls = emberclaw.v5_motion.Controls {
+        breath: 0.7, neck: 0.0, load: 0.8, settle: 0.0, tail: 0.0
+    }
+    for row in 0..ROWS {
+        let right_root = right[row * COLS]
+        let left_root = left[row * COLS]
+        assert emberclaw.v5_motion.body_delta(right_root, controls)
+            .sub(emberclaw.v5_motion.group_delta("wing_r_membrane", right_root, controls)).length() < 0.000001
+        assert emberclaw.v5_motion.body_delta(left_root, controls)
+            .sub(emberclaw.v5_motion.group_delta("wing_l_membrane", left_root, controls)).length() < 0.000001
+        for col in 0..(COLS - 1u64) {
+            let a = row * COLS + col
+            let b = a + COLS
+            let c = b + 1u64
+            let outward_r = right[b].sub(right[a]).cross(right[c].sub(right[a])).length()
+            let outward_l = left[b].sub(left[a]).cross(left[c].sub(left[a])).length()
+            assert std.f32.abs(outward_r) > 0.0000001
+            assert std.f32.abs(outward_l) > 0.0000001
+        }
+    }
+}
+
+test "triceps membrane keeps the existing seven-sample per-side morph field" {
+    let c = emberclaw.v5_motion.Controls {
+        breath: 0.7, neck: 0.0, load: 0.8, settle: 0.0, tail: 0.0
+    }
+    for side in [-1.0f32, 1.0] {
+        let anchors = emberclaw.v5_wing_pts(side)
+        let name = if side > 0.0 { "wing_r_membrane" } else { "wing_l_membrane" }
+        for sample in 0..7u64 {
+            let t = sample.to_f32() / 6.0
+            let p = lerp(anchors.shoulder, anchors.elbow, t)
+            let body_delta = emberclaw.v5_motion.body_delta(p, c)
+            let group_delta = emberclaw.v5_motion.group_delta(name, p, c)
+            assert body_delta.sub(group_delta).length() < 0.000001
+        }
+    }
+}

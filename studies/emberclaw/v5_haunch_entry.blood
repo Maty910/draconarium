@@ -1,0 +1,71 @@
+/// Standalone two-OBJ V5b low-haunch stage. Usage:
+/// blood run emberclaw.v5_haunch_entry.main -- BODY_IN PARTS_IN BODY_OUT PARTS_OUT
+namespace emberclaw.v5_haunch_entry
+
+pub struct Paths {
+    pub body_in: str
+    pub parts_in: str
+    pub body_out: str
+    pub parts_out: str
+}
+
+priv fn read(path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("haunch: cannot read ${path}")
+            Vec.new<u8>()
+        }
+    }
+}
+
+priv fn write(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    try {
+        let parent = std.path.parent(path) ?? "."
+        std.sys.Fs.make_dir_all(parent)?
+        std.sys.Fs.write_atomic(path, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn run(paths: Paths) -> u8
+    needs { std.sys.Fs, std.sys.Stdio } {
+    let body = read(paths.body_in)
+    let parts = read(paths.parts_in)
+    if body.is_empty() || parts.is_empty() {
+        std.sys.Stdio.eprintln("haunch: empty input or input read failed")
+        return 1u8
+    }
+    let body_result = emberclaw.v5_haunch.adapt_obj(body.view_of())
+    let parts_result = emberclaw.v5_haunch.adapt_obj(parts.view_of())
+    if !emberclaw.v5_haunch.topology_preserved(body.view_of(), body_result.view_of())
+        || !emberclaw.v5_haunch.topology_preserved(parts.view_of(), parts_result.view_of()) {
+        std.sys.Stdio.eprintln("haunch: topology verification failed")
+        return 1u8
+    }
+    if !write(paths.body_out, body_result.view_of()) {
+        std.sys.Stdio.eprintln("haunch: cannot write ${paths.body_out}")
+        return 1u8
+    }
+    if !write(paths.parts_out, parts_result.view_of()) {
+        std.sys.Stdio.eprintln("haunch: cannot write ${paths.parts_out}")
+        return 1u8
+    }
+    std.sys.Stdio.write_out("wrote ${paths.body_out} and ${paths.parts_out} (haunch/digitigrade pass; faces and UVs preserved)\n") catch { e => { let _ = e } }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 4u64 {
+            std.sys.Stdio.eprintln("usage: blood run emberclaw.v5_haunch_entry.main -- BODY_IN PARTS_IN BODY_OUT PARTS_OUT")
+            return 2u8
+        }
+        run(Paths { body_in: args[0].clone(), parts_in: args[1].clone(),
+                    body_out: args[2].clone(), parts_out: args[3].clone() })
+    }
+}

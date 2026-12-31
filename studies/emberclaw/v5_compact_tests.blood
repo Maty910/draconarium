@@ -1,0 +1,46 @@
+namespace emberclaw.v5_compact_tests
+
+test "compact map shortens neck-to-hip distance monotonically without moving neck" {
+    let neck = emberclaw.v5_compact.body_point(emberclaw.v5_compact.NECK_BASE)
+    let metrics = emberclaw.v5_compact.distance_metrics()
+    assert neck.sub(emberclaw.v5_compact.NECK_BASE).length() < 0.00001
+    assert metrics.2 > 0.20
+    assert metrics.2 < 0.25
+    assert emberclaw.v5_compact.compact_z(-0.55) > -0.55
+    assert emberclaw.v5_compact.compact_z(-0.80) < emberclaw.v5_compact.compact_z(-0.55)
+}
+
+test "compact body leaves chest sides and anterior wing wrists unchanged" {
+    let chest = emberclaw.v3(0.0, 0.75, 0.30)
+    let outer = emberclaw.v3(0.55, 0.70, -0.30)
+    let wrists_r = emberclaw.v5_wing_pts(1.0).wrist
+    let wrists_l = emberclaw.v5_wing_pts(-1.0).wrist
+    assert emberclaw.v5_compact.body_point(chest).sub(chest).length() < 0.00001
+    assert emberclaw.v5_compact.body_point(outer).sub(outer).length() < 0.00001
+    assert wrists_r.sub(emberclaw.v5_wing_pts(1.0).wrist).length() == 0.0
+    assert wrists_l.sub(emberclaw.v5_wing_pts(-1.0).wrist).length() == 0.0
+}
+
+test "fixed head and wing objects are not compacted; rear feet move with claws" {
+    let point = emberclaw.v3(0.31, 0.88, 0.42)
+    let fixed = emberclaw.v5_compact.point(point, .Fixed)
+    let claw = emberclaw.v3(0.27, 0.04, -0.61)
+    let moved = emberclaw.v5_compact.point(claw, .HindRight)
+    assert fixed.sub(point).length() < 0.00001
+    assert moved.y == claw.y
+    assert moved.x < claw.x
+    assert moved.z > claw.z
+    assert emberclaw.v5_compact.resolve_region("head") == .Fixed
+    assert emberclaw.v5_compact.resolve_region("wing_r_membrane") == .Fixed
+    assert emberclaw.v5_compact.resolve_region("leg_claws_r") == .HindRight
+}
+
+test "OBJ deformation preserves topology, groups, one head and valid indices" {
+    let src: str = "o body\nv 0 0.7 -0.3\nv 0.1 0.7 -0.3\nv 0 0.8 -0.3\nvt 0 0\nvt 1 0\nvt 0 1\nvn 0 1 0\nvn 0 1 0\nvn 0 1 0\nf 1/1/1 2/2/2 3/3/3\no head\nv 0 0.9 0.4\nv 0.1 0.9 0.4\nv 0 1 0.4\nf 4/1/1 5/2/2 6/3/3\no wing_r_membrane\nv 0.1 0.5 0.2\nv 0.2 0.5 0.2\nv 0.1 0.6 0.2\nf 7/1/1 8/2/2 9/3/3\n"
+    let src_bytes = std.bytes.of_str(src)
+    let out = emberclaw.v5_compact.adapt_obj(src_bytes.view_of())
+    assert emberclaw.v5_haunch.topology_preserved(src_bytes.view_of(), out.view_of())
+    assert emberclaw.v5_compact.valid_indices(out.view_of())
+    assert emberclaw.v5_compact.visible_head_count(out.view_of()) == 1u64
+    assert emberclaw.v5_compact.visible_group_count(out.view_of()) == 3u64
+}

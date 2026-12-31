@@ -1,0 +1,300 @@
+/// C1 monotone posterior-torso compaction for an already-composed V5 family.
+/// Preserves global OBJ indices, face/UV records, wing spans and wrist anchors.
+namespace emberclaw.v5_compact
+
+@derive(Copy, Eq)
+pub enum Region {
+    Body,
+    Plates,
+    HindRight,
+    HindLeft,
+    Tail,
+    Fixed,
+}
+
+pub const NECK_BASE: emberclaw.V3 = emberclaw.V3 { x: 0.0, y: 0.725, z: 0.220 }
+pub const HIP_CENTER: emberclaw.V3 = emberclaw.V3 { x: 0.0, y: 0.665, z: -0.360 }
+pub const TAIL_ROOT_Z: f32 = -0.580
+pub const COMPRESSION: f32 = 0.25
+pub const BLEND_LENGTH: f32 = 0.20
+
+@inline
+priv fn clamp(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+/// Integrates a smoothstep slope change. Its derivative is continuous and
+/// monotone in [0.75, 1], with a 25% compressed lumbar slope behind the blend.
+pub fn compact_z(z: f32) -> f32 {
+    let q = NECK_BASE.z - z
+    if q <= 0.0 { return z }
+    let t = clamp(q / BLEND_LENGTH, 0.0, 1.0)
+    let delta = if q < BLEND_LENGTH {
+        COMPRESSION * BLEND_LENGTH * (t * t * t - 0.5 * t * t * t * t)
+    } else {
+        COMPRESSION * (q - 0.5 * BLEND_LENGTH)
+    }
+    z + delta
+}
+
+priv fn fall(a: f32, b: f32, x: f32) -> f32 {
+    let t = clamp((x - a) / (b - a), 0.0, 1.0)
+    1.0 - t * t * (3.0 - 2.0 * t)
+}
+
+/// Warp the continuous body only inside the torso's centerline envelope;
+/// this leaves both anterior arm roots and distal forelimbs fixed.
+pub fn body_point(p: emberclaw.V3) -> emberclaw.V3 {
+    let lateral = fall(0.30, 0.50, std.f32.abs(p.x))
+    emberclaw.v3(p.x, p.y, p.z + (compact_z(p.z) - p.z) * lateral)
+}
+
+/// Hind legs and their claws translate together to the new hip station;
+/// vertical support and digit geometry are unchanged.
+pub fn hind_point(p: emberclaw.V3, side: f32) -> emberclaw.V3 {
+    let shift = compact_z(HIP_CENTER.z) - HIP_CENTER.z
+    emberclaw.v3(p.x - side * 0.040, p.y, p.z + shift)
+}
+
+/// A rigid root translation follows the posterior body without shortening or
+/// bending the tail's authored arc.
+pub fn tail_point(p: emberclaw.V3) -> emberclaw.V3 {
+    let shift = compact_z(TAIL_ROOT_Z) - TAIL_ROOT_Z
+    emberclaw.v3(p.x, p.y, p.z + shift)
+}
+
+pub fn resolve_region(name: str) -> Region {
+    if name == "body" { .Body }
+    else if name == "torso_plates" || name == "thigh_scutes" { .Plates }
+    else if name == "leg_r" || name == "leg_claws_r" { .HindRight }
+    else if name == "leg_l" || name == "leg_claws_l" { .HindLeft }
+    else if name.starts_with("tail_") { .Tail }
+    else { .Fixed }
+}
+
+pub fn point(p: emberclaw.V3, kind: Region) -> emberclaw.V3 {
+    match kind {
+        .Body => body_point(p),
+        .Plates => body_point(p),
+        .HindRight => hind_point(p, 1.0),
+        .HindLeft => hind_point(p, -1.0),
+        .Tail => tail_point(p),
+        .Fixed => p,
+    }
+}
+
+pub fn normal(n: emberclaw.V3, p: emberclaw.V3, kind: Region) -> emberclaw.V3 {
+    if kind == .Fixed || kind == .Tail || kind == .HindRight || kind == .HindLeft {
+        return n.unit()
+    }
+    let e = 0.001f32
+    let jx = point(p.add(emberclaw.v3(e, 0.0, 0.0)), kind)
+        .sub(point(p.sub(emberclaw.v3(e, 0.0, 0.0)), kind)).mul(0.5 / e)
+    let jy = point(p.add(emberclaw.v3(0.0, e, 0.0)), kind)
+        .sub(point(p.sub(emberclaw.v3(0.0, e, 0.0)), kind)).mul(0.5 / e)
+    let jz = point(p.add(emberclaw.v3(0.0, 0.0, e)), kind)
+        .sub(point(p.sub(emberclaw.v3(0.0, 0.0, e)), kind)).mul(0.5 / e)
+    let det = jx.dot(jy.cross(jz))
+    if std.f32.abs(det) < 1.0e-5 { return n.unit() }
+    jy.cross(jz).mul(n.x).add(jz.cross(jx).mul(n.y)).add(jx.cross(jy).mul(n.z))
+        .mul(1.0 / det).unit()
+}
+
+/// Measured centerline distance from the V5b neck base to posterior hip.
+pub fn distance_metrics() -> (f32, f32, f32) {
+    let before = NECK_BASE.sub(HIP_CENTER).length()
+    let after = NECK_BASE.sub(body_point(HIP_CENTER)).length()
+    (before, after, (before - after) / before)
+}
+
+priv fn skip_ws(data: [u8], i_in: u64, end: u64) -> u64 {
+    let i = i_in
+    while i < end && (data[i] == 32u8 || data[i] == 9u8) { i += 1 }
+    i
+}
+
+priv fn token_end(data: [u8], i_in: u64, end: u64) -> u64 {
+    let i = i_in
+    while i < end && data[i] != 32u8 && data[i] != 9u8 { i += 1 }
+    i
+}
+
+priv fn number(data: [u8], start: u64, end: u64) -> f32 {
+    (std.num.parse_f64(std.text.from_utf8_slice(data[start..end]) ?? "0") ?? 0.0).to_f32()
+}
+
+priv fn triple(data: [u8], start: u64, end: u64) -> emberclaw.V3 {
+    let a = skip_ws(data, start, end)
+    let b = token_end(data, a, end)
+    let c = skip_ws(data, b, end)
+    let d = token_end(data, c, end)
+    let e = skip_ws(data, d, end)
+    let f = token_end(data, e, end)
+    emberclaw.v3(number(data, a, b), number(data, c, d), number(data, e, f))
+}
+
+priv fn line_name(data: [u8], start: u64, end: u64) -> str {
+    let a = skip_ws(data, start + 2u64, end)
+    std.text.from_utf8_slice(data[a..end]) ?? ""
+}
+
+priv fn copy_line(mut out: std.bytes.Bytes, source: [u8], start: u64, end: u64, newline: bool) {
+    out.push_bytes(source[start..end])
+    if newline { out.push_byte(10u8) }
+}
+
+pub fn adapt_obj(source: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(source.len)
+    let active: str = ""
+    let positions: Vec<emberclaw.V3> = Vec.new<emberclaw.V3>()
+    let normal_index = 0u64
+    let i = 0u64
+    while i < source.len {
+        let start = i
+        while i < source.len && source[i] != 10u8 { i += 1 }
+        let end = i
+        let newline = i < source.len
+        if newline { i += 1 }
+        let clean_end = if end > start && source[end - 1u64] == 13u8 { end - 1u64 } else { end }
+        let len = clean_end - start
+        if len >= 2u64 && source[start] == 111u8 && source[start + 1u64] == 32u8 {
+            active = line_name(source, start, clean_end)
+            positions.clear()
+            normal_index = 0u64
+            copy_line(mut out, source, start, end, newline)
+        } else if len >= 2u64 && source[start] == 103u8 && source[start + 1u64] == 32u8 {
+            let name = line_name(source, start, clean_end)
+            if name.len() > 0 { active = name }
+            copy_line(mut out, source, start, end, newline)
+        } else if len >= 2u64 && source[start] == 118u8 && source[start + 1u64] == 32u8 {
+            let p = triple(source, start + 2u64, clean_end)
+            positions.push(p)
+            let q = point(p, resolve_region(active))
+            out.push_str("v ${q.x} ${q.y} ${q.z}")
+            if newline { out.push_byte(10u8) }
+        } else if len >= 3u64 && source[start] == 118u8 && source[start + 1u64] == 110u8
+            && source[start + 2u64] == 32u8 {
+            let kind = resolve_region(active)
+            if kind == .Fixed || kind == .Tail || kind == .HindRight || kind == .HindLeft {
+                copy_line(mut out, source, start, end, newline)
+            } else {
+                let p = if normal_index < positions.len() { positions[normal_index] }
+                    else { emberclaw.v3(0.0, 0.65, -0.35) }
+                normal_index += 1u64
+                let n = normal(triple(source, start + 3u64, clean_end), p, kind)
+                out.push_str("vn ${n.x} ${n.y} ${n.z}")
+                if newline { out.push_byte(10u8) }
+            }
+        } else {
+            copy_line(mut out, source, start, end, newline)
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn count_records(source: [u8], a: u8, b: u8) -> u64 {
+    let count = 0u64
+    let i = 0u64
+    while i < source.len {
+        let start = i
+        while i < source.len && source[i] != 10u8 { i += 1 }
+        if i < source.len { i += 1 }
+        if i - start >= 2u64 && source[start] == a && source[start + 1u64] == b {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn parse_index(data: [u8], start: u64, end: u64) -> u64 {
+    if start >= end { return 0u64 }
+    std.num.parse_u64(std.text.from_utf8_slice(data[start..end]) ?? "") ?? 0u64
+}
+
+priv fn face_token_valid(data: [u8], start: u64, end: u64, nv: u64, nt: u64, nn: u64) -> bool {
+    let s1 = start
+    while s1 < end && data[s1] != 47u8 { s1 += 1 }
+    let vi = parse_index(data, start, s1)
+    if vi == 0u64 || vi > nv { return false }
+    if s1 == end { return true }
+    let s2 = s1 + 1u64
+    while s2 < end && data[s2] != 47u8 { s2 += 1 }
+    let ti = parse_index(data, s1 + 1u64, s2)
+    if s2 > s1 + 1u64 && (ti == 0u64 || ti > nt) { return false }
+    if s2 == end { return true }
+    let ni = parse_index(data, s2 + 1u64, end)
+    ni > 0u64 && ni <= nn
+}
+
+pub fn valid_indices(source: [u8]) -> bool {
+    let nv = count_records(source, 118u8, 32u8)
+    let nt = count_records(source, 118u8, 116u8)
+    let nn = count_records(source, 118u8, 110u8)
+    let i = 0u64
+    while i < source.len {
+        let start = i
+        while i < source.len && source[i] != 10u8 { i += 1 }
+        let end = i
+        if i < source.len { i += 1 }
+        if end - start >= 2u64 && source[start] == 102u8 && source[start + 1u64] == 32u8 {
+            let cursor = start + 2u64
+            while cursor < end {
+                let a = skip_ws(source, cursor, end)
+                if a >= end { break }
+                let b = token_end(source, a, end)
+                if !face_token_valid(source, a, b, nv, nt, nn) { return false }
+                cursor = b
+            }
+        }
+    }
+    true
+}
+
+pub fn visible_group_count(source: [u8]) -> u64 {
+    let names: Set<str> = Set.new<str>()
+    let active: str = ""
+    let i = 0u64
+    while i < source.len {
+        let start = i
+        while i < source.len && source[i] != 10u8 { i += 1 }
+        let end = i
+        if i < source.len { i += 1 }
+        if end - start >= 2u64 && source[start] == 111u8 && source[start + 1u64] == 32u8 {
+            active = line_name(source, start, end)
+        } else if end - start >= 2u64 && source[start] == 102u8 && source[start + 1u64] == 32u8 {
+            names.insert(active.clone())
+        }
+    }
+    names.len()
+}
+
+pub fn visible_head_count(source: [u8]) -> u64 {
+    let count = 0u64
+    let active: str = ""
+    let has_faces = false
+    let i = 0u64
+    while i < source.len {
+        let start = i
+        while i < source.len && source[i] != 10u8 { i += 1 }
+        let end = i
+        if i < source.len { i += 1 }
+        if end - start >= 2u64 && source[start] == 111u8 && source[start + 1u64] == 32u8 {
+            if active == "head" && has_faces { count += 1u64 }
+            active = line_name(source, start, end)
+            has_faces = false
+        } else if active == "head" && end - start >= 2u64 && source[start] == 102u8
+            && source[start + 1u64] == 32u8 {
+            has_faces = true
+        }
+    }
+    if active == "head" && has_faces { count += 1u64 }
+    count
+}
+
+pub fn family_valid(source: [u8], result: [u8]) -> bool {
+    emberclaw.v5_haunch.topology_preserved(source, result)
+        && valid_indices(result)
+        && visible_group_count(result) == 32u64
+        && visible_head_count(result) == 1u64
+}
+

@@ -1,0 +1,42 @@
+namespace emberclaw.arm_sweep_tests
+
+test "oval sweep distance stays continuous across dense station joins" {
+    let pts: Vec<emberclaw.V3> = Vec.new<emberclaw.V3>()
+    let widths: Vec<f32> = Vec.new<f32>()
+    let depths: Vec<f32> = Vec.new<f32>()
+    for i in 0..9u64 {
+        pts.push(emberclaw.v3(i.to_f32() * 0.08, 0.0, 0.0))
+        widths.push(if i < 4u64 { 0.10 } else { 0.07 })
+        depths.push(if i < 4u64 { 0.075 } else { 0.052 })
+    }
+    let prim: emberclaw.Prim = .SweepOval {
+        pts, widths, depths, fold: emberclaw.v3(0.0, 0.0, 1.0)
+    }
+    // Probe on both sides of every station, including the taper transition.
+    // A true continuous sweep cannot open a station-sized gap or form a ridge.
+    for i in 1..8u64 {
+        let x = i.to_f32() * 0.08
+        let before = emberclaw.prim_eval(prim, emberclaw.v3(x - 0.0001, 0.045, 0.0))
+        let after = emberclaw.prim_eval(prim, emberclaw.v3(x + 0.0001, 0.045, 0.0))
+        assert std.f32.abs(before - after) < 0.001
+    }
+}
+
+test "arm profile has a narrow humerus, bony elbow, eccentric belly and tendon taper" {
+    for side in [1.0f32, -1.0f32] {
+        let profile = emberclaw.limb_sweep_profiles(side)
+        let widths = profile.1
+        let depths = profile.2
+        assert widths[24] < widths[8]
+        assert widths[24] < widths[8] * 0.80
+        assert widths[32] > widths[24] * 1.05
+        assert widths[64] > widths[32] * 1.20
+        assert widths[64] > 0.108 + emberclaw.LIMB_RADIUS_OFFSET - 1.0e-5
+        assert depths[64] < widths[64] * 0.85
+        assert widths[96] < widths[64] * 0.75
+        assert widths[96] < 0.040 + emberclaw.LIMB_RADIUS_OFFSET + 1.0e-5
+        assert widths[112] == 0.035 + emberclaw.LIMB_RADIUS_OFFSET
+        assert profile.0[32].sub(emberclaw.wing_pts(side).elbow).length() < 1.0e-4
+        assert profile.0[112].sub(emberclaw.wing_pts(side).wrist).length() < 1.0e-4
+    }
+}

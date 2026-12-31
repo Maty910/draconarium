@@ -1,0 +1,304 @@
+/// Companion OBJ generator: takes the fixed-parts export (`emberclaw.obj`)
+/// and returns the same file posed for the breathing/weight `Pose`, keeping
+/// every index, face, UV, group, material and line order intact.
+///
+/// Group policy:
+///   - HeadRigid (`head`, `jaw`, `horns`, `eyelids`, `head_web`, `sleep_lid_line`,
+///     and `teeth_*`, `eye_*`, `pupil_*`, `face*`): every vertex is translated by
+///     the same rigid head-pivot displacement `pose_head_delta(pose)`, so face,
+///     eyes, jaw, teeth, horns and eyelids stay locked together; normals are
+///     untouched (a pure translation cannot rotate or stretch the eyes).
+///   - TorsoPlates (`torso_plates`, `neck_plates`): vertices follow
+///     `pose_torso_point` and normals follow `pose_torso_normal`
+///     (inverse-transpose scale, renormalized), matching the breathing skin.
+///   - Wing (all `wing_*` groups): the alar respiration target is applied as one
+///     continuous 5 mm fold displacement, preserving seams and normals.
+///   - Fixed (everything else: legs, claws,
+///     tail segments, thigh scutes, unknown groups): copied byte-for-byte.
+///
+/// Faces and UV lines are never rewritten; positive scale/translation preserves
+/// winding and orientation, so topology and outward normals stay coherent.
+namespace emberclaw
+
+@derive(Copy, Eq, Show)
+pub enum CompanionKind {
+    HeadRigid,
+    TorsoPlates,
+    Wing,
+    Fixed,
+}
+
+/// Classify one OBJ object/group name into its companion transform policy.
+pub fn companion_kind(name: str) -> CompanionKind {
+    if name == "torso_plates" || name == "neck_plates" {
+        .TorsoPlates
+    } else if name.starts_with("wing_") {
+        .Wing
+    } else if name == "head" || name == "jaw" || name == "horns" || name == "eyelids"
+        || name == "head_web" || name == "sleep_lid_line" || name == "face"
+        || name.starts_with("teeth_") || name.starts_with("eye_")
+        || name.starts_with("pupil_") || name.starts_with("face_") {
+        .HeadRigid
+    } else {
+        .Fixed
+    }
+}
+
+@inline
+priv fn skip_ws_bytes(data: [u8], i_in: u64, end: u64) -> u64 {
+    let i = i_in
+    while i < end && (data[i] == 32u8 || data[i] == 9u8) {
+        i += 1
+    }
+    i
+}
+
+@inline
+priv fn token_end_bytes(data: [u8], i_in: u64, end: u64) -> u64 {
+    let i = i_in
+    while i < end && data[i] != 32u8 && data[i] != 9u8 {
+        i += 1
+    }
+    i
+}
+
+/// Fast ASCII OBJ float parser (sign, digits, fraction, optional exponent).
+priv fn parse_f32_span(data: [u8], start: u64, end: u64) -> f32 {
+    let i = start
+    let sign = 1.0f64
+    if i < end && (data[i] == 45u8 || data[i] == 43u8) {
+        if data[i] == 45u8 {
+            sign = -1.0
+        }
+        i += 1
+    }
+    let mant = 0.0f64
+    let frac = 0u64
+    let dot = false
+    let exp = 0i64
+    let parsing = true
+    while i < end && parsing {
+        let c = data[i]
+        if c >= 48u8 && c <= 57u8 {
+            mant = mant * 10.0 + (c - 48u8).to_f64()
+            if dot {
+                frac += 1u64
+            }
+            i += 1
+        } else if c == 46u8 {
+            dot = true
+            i += 1
+        } else if c == 101u8 || c == 69u8 {
+            i += 1
+            let esign = 1i64
+            if i < end && (data[i] == 45u8 || data[i] == 43u8) {
+                if data[i] == 45u8 {
+                    esign = -1i64
+                }
+                i += 1
+            }
+            let e = 0i64
+            while i < end && data[i] >= 48u8 && data[i] <= 57u8 {
+                e = e * 10i64 + (data[i] - 48u8).to_i64()
+                i += 1
+            }
+            exp = esign * e
+            parsing = false
+        } else {
+            i += 1
+        }
+    }
+    let v = sign * mant
+    let p = exp - frac.to_i64()
+    if p >= 0i64 {
+        let count = p.to_u64()
+        for _ in 0..count {
+            v *= 10.0
+        }
+    } else {
+        let count = (-p).to_u64()
+        for _ in 0..count {
+            v /= 10.0
+        }
+    }
+    v.to_f32()
+}
+
+/// Parse the three coordinates after a line prefix (`v `, `vn `).
+priv fn parse_triple(data: [u8], start: u64, end: u64) -> (f32, f32, f32) {
+    let i = skip_ws_bytes(data, start, end)
+    let a0 = i
+    let a1 = token_end_bytes(data, a0, end)
+    let x = parse_f32_span(data, a0, a1)
+    i = skip_ws_bytes(data, a1, end)
+    let b0 = i
+    let b1 = token_end_bytes(data, b0, end)
+    let y = parse_f32_span(data, b0, b1)
+    i = skip_ws_bytes(data, b1, end)
+    let c0 = i
+    let c1 = token_end_bytes(data, c0, end)
+    let z = parse_f32_span(data, c0, c1)
+    (x, y, z)
+}
+
+priv fn wing_side_for_name(name: str) -> f32 {
+    if name.contains("_l_") || name.ends_with("_l") { -1.0 } else { 1.0 }
+}
+
+/// Sculpt every wing object with one C1 positional field. Only xyz/normals are
+/// rewritten; object/group order, UVs, materials, faces and indices stay verbatim.
+pub fn sculpt_wing_bytes(source: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(source.len() + 256u64)
+    let n = source.len()
+    let mode = CompanionKind.Fixed
+    let side = 1.0f32
+    let positions: Vec<V3> = Vec.new<V3>()
+    let normal_index = 0u64
+    let i = 0u64
+    while i < n {
+        let start = i
+        while i < n && source[i] != 10u8 {
+            i += 1
+        }
+        let content_end = i
+        if i < n { i += 1 }
+        let raw_end = i
+        let cend = if content_end > start && source[content_end - 1u64] == 13u8 {
+            content_end - 1u64
+        } else {
+            content_end
+        }
+        let len = cend - start
+        if len >= 2u64 && source[start] == 111u8 && source[start + 1u64] == 32u8 {
+            let a = skip_ws_bytes(source, start + 2u64, cend)
+            let b = cend
+            while b > a && (source[b - 1u64] == 32u8 || source[b - 1u64] == 9u8) {
+                b -= 1u64
+            }
+            let name = std.text.from_utf8_slice(source[a..b]) ?? ""
+            mode = companion_kind(name)
+            side = wing_side_for_name(name)
+            positions.clear()
+            normal_index = 0u64
+            out.push_bytes(source[start..raw_end])
+        } else if len >= 2u64 && source[start] == 118u8 && source[start + 1u64] == 32u8 && mode == .Wing {
+            let (x, y, z) = parse_triple(source, start + 2u64, cend)
+            let p = v3(x, y, z)
+            positions.push(p)
+            let q = wing_sculpt_point(p, side)
+            out.push_str("v ${q.x} ${q.y} ${q.z}\n")
+        } else if len >= 3u64 && source[start] == 118u8 && source[start + 1u64] == 110u8
+            && source[start + 2u64] == 32u8 && mode == .Wing {
+            let (x, y, z) = parse_triple(source, start + 3u64, cend)
+            let p = if normal_index < positions.len() { positions[normal_index] } else { WRIST_R }
+            let q = wing_deform_normal(v3(x, y, z), p, side, 0.0)
+            out.push_str("vn ${q.x} ${q.y} ${q.z}\n")
+            normal_index += 1u64
+        } else {
+            out.push_bytes(source[start..raw_end])
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn write_sculpted_wings(source_path: str, out_path: str) -> () needs { std.sys.Fs }
+    fails { std.sys.IoError } {
+    let source = std.sys.Fs.read(source_path)?
+    let out = sculpt_wing_bytes(source.view_of())
+    std.sys.Fs.write_atomic(out_path, out.view_of())?
+}
+
+/// Transform the text of a fixed-parts OBJ into a companion OBJ for `pose`.
+/// Vertex order, face indices, UVs and all non-vertex lines are preserved.
+pub fn companion_bytes(source: [u8], pose: Pose) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(source.len() + 256u64)
+    let delta = pose_head_delta(pose)
+    let n = source.len()
+    let mode = CompanionKind.Fixed
+    let wing_side = 1.0f32
+    let wing_vertices: Vec<V3> = Vec.new<V3>()
+    let wing_normal_index = 0u64
+    let i = 0u64
+    while i < n {
+        let start = i
+        while i < n && source[i] != 10u8 {
+            i += 1
+        }
+        let content_end = i
+        if i < n {
+            i += 1
+        }
+        let raw_end = i
+        let cend = if content_end > start && source[content_end - 1u64] == 13u8 {
+            content_end - 1u64
+        } else {
+            content_end
+        }
+        let len = cend - start
+        if len >= 2u64 && source[start] == 111u8 && source[start + 1u64] == 32u8 {
+            // "o <name>": switch transform policy for the following block.
+            let a = skip_ws_bytes(source, start + 2u64, cend)
+            let b = cend
+            while b > a && (source[b - 1u64] == 32u8 || source[b - 1u64] == 9u8) {
+                b -= 1u64
+            }
+            let name = std.text.from_utf8_slice(source[a..b]) ?? ""
+            mode = companion_kind(name)
+            wing_side = if name.contains("_l_") || name.ends_with("_l") { -1.0 } else { 1.0 }
+            wing_vertices.clear()
+            wing_normal_index = 0u64
+            out.push_bytes(source[start..raw_end])
+        } else if len >= 2u64 && source[start] == 118u8 && source[start + 1u64] == 32u8 {
+            // "v x y z"
+            if mode == .Fixed {
+                out.push_bytes(source[start..raw_end])
+            } else {
+                let (x, y, z) = parse_triple(source, start + 2u64, cend)
+                let p = if mode == .Wing {
+                    let base = v3(x, y, z)
+                    wing_vertices.push(base)
+                    wing_breath_point(base, wing_side, pose.breath)
+                } else if mode == .HeadRigid {
+                    v3(x, y, z).add(delta)
+                } else {
+                    pose_torso_point(v3(x, y, z), pose)
+                }
+                out.push_str("v ${p.x} ${p.y} ${p.z}\n")
+            }
+        } else if len >= 3u64 && source[start] == 118u8 && source[start + 1u64] == 110u8
+            && source[start + 2u64] == 32u8 {
+            // "vn x y z": head groups keep normals verbatim (rigid translation);
+            // plates use inverse-transpose scaling; fixed groups copy verbatim.
+            if mode == .TorsoPlates {
+                let (x, y, z) = parse_triple(source, start + 3u64, cend)
+                let q = pose_torso_normal(v3(x, y, z), pose)
+                out.push_str("vn ${q.x} ${q.y} ${q.z}\n")
+            } else if mode == .Wing {
+                if pose.breath == 0.0 {
+                    out.push_bytes(source[start..raw_end])
+                } else {
+                    let (x, y, z) = parse_triple(source, start + 3u64, cend)
+                    let p = if wing_normal_index < wing_vertices.len() { wing_vertices[wing_normal_index] } else { WRIST_R }
+                    let q = wing_breath_normal(v3(x, y, z), p, wing_side, pose.breath)
+                    out.push_str("vn ${q.x} ${q.y} ${q.z}\n")
+                    wing_normal_index += 1u64
+                }
+            } else {
+                out.push_bytes(source[start..raw_end])
+            }
+        } else {
+            // "vt", "f", groups, materials, comments, blank lines: verbatim.
+            out.push_bytes(source[start..raw_end])
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Read `source_path` (`emberclaw.obj`), build the companion in `pose`, and
+/// write it to `out_path`. Parent directories are created by the caller.
+pub fn write_companion(source_path: str, out_path: str, pose: Pose) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let source = std.sys.Fs.read(source_path)?
+    let text = companion_bytes(source.view_of(), pose)
+    // Sibling temp file + atomic rename; safe for concurrent readers.
+    std.sys.Fs.write_atomic(out_path, text.view_of())?
+}

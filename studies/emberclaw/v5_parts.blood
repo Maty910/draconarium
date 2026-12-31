@@ -1,0 +1,834 @@
+/// Independent v5 OBJ piece adaptation. Geometry is driven by caller-supplied
+/// anchors so the module does not depend on the in-flight anatomy revision.
+namespace emberclaw.v5
+
+@derive(Copy)
+priv struct PlatePose {
+    center_from: emberclaw.V3
+    center_to: emberclaw.V3
+    normal_from: emberclaw.V3
+    normal_to: emberclaw.V3
+}
+
+pub struct Anchors {
+    pub body_scale_x: f32
+    pub body_scale_z: f32
+    pub neck_center_y: f32
+    pub neck_scale: f32
+    pub shoulder_r: emberclaw.V3
+    pub elbow_r: emberclaw.V3
+    pub wrist_r: emberclaw.V3
+    pub shoulder_l: emberclaw.V3
+    pub elbow_l: emberclaw.V3
+    pub wrist_l: emberclaw.V3
+    pub fold_r: emberclaw.V3
+    pub fold_l: emberclaw.V3
+}
+
+/// Resolve the final limb anchors from anatomy.blood rather than duplicating
+/// the in-flight source of truth.
+pub fn default_anchors() -> Anchors {
+    let right = emberclaw.v5_wing_pts(1.0)
+    let left = emberclaw.v5_wing_pts(-1.0)
+    Anchors {
+        body_scale_x: 0.94, body_scale_z: 0.94, neck_center_y: 0.91, neck_scale: 0.82,
+        shoulder_r: right.shoulder, elbow_r: right.elbow, wrist_r: right.wrist,
+        shoulder_l: left.shoulder, elbow_l: left.elbow, wrist_l: left.wrist,
+        fold_r: emberclaw.v3(0.40, 0.54, -0.42), fold_l: emberclaw.v3(-0.40, 0.54, -0.42)
+    }
+}
+
+@inline
+priv fn mix(a: f32, b: f32, t: f32) -> f32 { a * (1.0 - t) + b * t }
+
+@inline
+priv fn smooth(t0: f32, t1: f32, x: f32) -> f32 {
+    let t = std.num.clamp<f32>((x - t0) / (t1 - t0), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Compact torso/neck deformation; face, tail and legs remain identity.
+pub fn body_point(p: emberclaw.V3, anchors: Anchors) -> emberclaw.V3 {
+    let torso = smooth(0.30, 0.70, p.y) * smooth(-0.80, -0.25, p.z)
+    let neck = smooth(0.70, 1.02, p.y) * smooth(0.42, 0.80, p.z)
+    let sx = mix(1.0, anchors.body_scale_x, torso)
+    let sz = mix(1.0, anchors.body_scale_z, torso)
+    let sy = mix(1.0, anchors.neck_scale, neck)
+    emberclaw.v3(p.x * sx, anchors.neck_center_y + (p.y - anchors.neck_center_y) * sy, p.z * sz)
+}
+
+priv fn nearest_surface(p: emberclaw.V3, surface: [emberclaw.V3]) -> emberclaw.V3 {
+    if surface.len == 0 { return p }
+    let best = surface[0]
+    let d2 = p.sub(best).dot(p.sub(best))
+    for q in surface {
+        let delta = p.sub(q)
+        let next = delta.dot(delta)
+        if next < d2 { d2 = next; best = q }
+    }
+    best
+}
+
+/// Read only OBJ position records for the v5 body surface.
+pub fn body_surface(source: [u8]) -> Vec<emberclaw.V3> {
+    let out: Vec<emberclaw.V3> = Vec.new<emberclaw.V3>()
+    let i = 0u64
+    while i < source.len {
+        let start = i
+        while i < source.len && source[i] != 10u8 { i += 1 }
+        let end = i
+        if i < source.len { i += 1 }
+        let cend = if end > start && source[end - 1u64] == 13u8 { end - 1u64 } else { end }
+        if cend - start >= 2u64 && source[start] == 118u8 && source[start + 1u64] == 32u8 {
+            out.push(triple(source, start + 2u64, cend))
+        }
+    }
+    out
+}
+
+pub fn body_normals(source: [u8]) -> Vec<emberclaw.V3> {
+    let out: Vec<emberclaw.V3> = Vec.new<emberclaw.V3>()
+    let i = 0u64
+    while i < source.len {
+        let start = i
+        while i < source.len && source[i] != 10u8 { i += 1 }
+        let end = i
+        if i < source.len { i += 1 }
+        let cend = if end > start && source[end - 1u64] == 13u8 { end - 1u64 } else { end }
+        if cend - start >= 3u64 && source[start] == 118u8 && source[start + 1u64] == 110u8
+            && source[start + 2u64] == 32u8 {
+            out.push(triple(source, start + 3u64, cend).unit())
+        }
+    }
+    out
+}
+
+priv fn nearest_index(p: emberclaw.V3, surface: [emberclaw.V3]) -> u64 {
+    if surface.len == 0 { return 0u64 }
+    let best = 0u64
+    let d2 = p.sub(surface[0]).dot(p.sub(surface[0]))
+    for i in 1..surface.len {
+        let delta = p.sub(surface[i])
+        let next = delta.dot(delta)
+        if next < d2 { d2 = next; best = i }
+    }
+    best
+}
+
+/// Find one stable contact target for an entire plate. The caller applies this
+/// translation to the whole object, preserving its relief and triangle shape.
+pub fn project_plate(p: emberclaw.V3, surface: [emberclaw.V3], normals: [emberclaw.V3], embed: f32) -> emberclaw.V3 {
+    if surface.len == 0 { return p }
+    let index = nearest_index(p, surface)
+    let q = surface[index]
+    let outward = if index < normals.len { normals[index].unit() } else { p.sub(q).unit() }
+    q.add(outward.mul(embed))
+}
+
+priv fn skip_ws(data: [u8], i_in: u64, end: u64) -> u64 {
+    let i = i_in
+    while i < end && (data[i] == 32u8 || data[i] == 9u8) { i += 1 }
+    i
+}
+
+priv fn token_end(data: [u8], i_in: u64, end: u64) -> u64 {
+    let i = i_in
+    while i < end && data[i] != 32u8 && data[i] != 9u8 { i += 1 }
+    i
+}
+
+priv fn uf_root(parent: [u32], value: u64) -> u64 {
+    let i = value
+    while parent[i].to_u64() != i { i = parent[i].to_u64() }
+    i
+}
+
+priv fn uf_join(mut parent: Vec<u32>, a: u64, b: u64) {
+    let ra = uf_root(parent.view_of(), a)
+    let rb = uf_root(parent.view_of(), b)
+    if ra != rb { parent[rb] = ra.to_u32() }
+}
+
+priv fn face_index(data: [u8], start: u64, end: u64) -> u64 {
+    let slash = start
+    while slash < end && data[slash] != 47u8 { slash += 1 }
+    let token = std.text.from_utf8_slice(data[start..slash]) ?? "1"
+    (std.num.parse_u64(token) ?? 1u64) - 1u64
+}
+
+priv fn parse_num(s: str) -> f32 {
+    let x: f64 = std.num.parse_f64(s) ?? 0.0
+    x.to_f32()
+}
+
+priv fn triple(data: [u8], start: u64, end: u64) -> emberclaw.V3 {
+    let a = skip_ws(data, start, end)
+    let b = token_end(data, a, end)
+    let c = skip_ws(data, b, end)
+    let d = token_end(data, c, end)
+    let e = skip_ws(data, d, end)
+    let f = token_end(data, e, end)
+    emberclaw.v3(parse_num(std.text.from_utf8_slice(data[a..b]) ?? ""),
+        parse_num(std.text.from_utf8_slice(data[c..d]) ?? ""),
+        parse_num(std.text.from_utf8_slice(data[e..f]) ?? ""))
+}
+
+priv fn is_wing(name: str) -> bool { name.starts_with("wing_") }
+priv fn side(name: str) -> f32 { if name.contains("_l_") || name.ends_with("_l") { -1.0 } else { 1.0 } }
+pub fn is_distal_fan(name: str) -> bool {
+    name.ends_with("_bones") || name.ends_with("_membrane") || name.ends_with("_claws")
+        || name.starts_with("wing_leading_web_")
+}
+
+pub fn wing_base_point(p: emberclaw.V3, s: f32, a: Anchors) -> emberclaw.V3 {
+    let sh = if s > 0.0 { a.shoulder_r } else { a.shoulder_l }
+    let el = if s > 0.0 { a.elbow_r } else { a.elbow_l }
+    let wr = if s > 0.0 { a.wrist_r } else { a.wrist_l }
+    let old_sh = if s > 0.0 { emberclaw.v3(0.180, 0.756, 0.265) } else { emberclaw.v3(-0.186, 0.760, 0.330) }
+    let old_el = if s > 0.0 { emberclaw.v3(0.615, 0.790, -0.250) } else { emberclaw.v3(-0.610, 0.790, -0.190) }
+    let old_wr = if s > 0.0 { emberclaw.v3(0.526, 0.066, 0.512) } else { emberclaw.v3(-0.454, 0.066, 0.584) }
+    // One orientation-preserving affine frame map is shared by all wing
+    // objects. Unlike localized elbow weights it cannot crease or fold a web.
+    let e1 = old_sh.sub(old_wr)
+    let e2 = old_el.sub(old_wr)
+    let t1 = sh.sub(wr)
+    let t2 = el.sub(wr)
+    let n0 = e1.cross(e2)
+    let n1 = t1.cross(t2)
+    let g11 = e1.dot(e1)
+    let g12 = e1.dot(e2)
+    let g22 = e2.dot(e2)
+    let det = g11 * g22 - g12 * g12
+    let d = p.sub(old_wr)
+    let d1 = d.dot(e1)
+    let d2 = d.dot(e2)
+    let alpha = (d1 * g22 - d2 * g12) / det
+    let beta = (d2 * g11 - d1 * g12) / det
+    let normal_scale = std.f32.sqrt(n1.dot(n1) / n0.dot(n0))
+    wr.add(t1.mul(alpha)).add(t2.mul(beta))
+        .add(n1.unit().mul(d.dot(n0.unit()) * normal_scale))
+}
+
+// Keep parts-c's distal drift, then enlarge the fan in its visible side plane.
+// X is intentionally unchanged: falange spacing and membrane scallops survive.
+priv const PARTS_C_SHIFT: emberclaw.V3 = emberclaw.V3 { x: 0.0, y: 0.11, z: -0.42 }
+priv const FAN_GROW_Y: f32 = 0.28
+priv const FAN_GROW_Z: f32 = 0.35
+priv const FAN_START: f32 = 0.30
+priv const FAN_END: f32 = 1.35
+priv const LOW_GROW_Y: f32 = 0.05
+priv const LOW_GROW_Z: f32 = 0.45
+priv const LOW_SHIFT_Y: f32 = -0.55
+priv const LOW_SHIFT_Z: f32 = -0.10
+priv const FAN_FOLD_DOWN: f32 = -0.30
+priv const FAN_FOLD_BACK: f32 = -0.12
+priv const FAN_RADIAL_GROW_Y: f32 = 0.16
+priv const FAN_RADIAL_GROW_Z: f32 = 0.36
+priv const FAN_LATERAL: f32 = 0.26
+priv const H_FOLD_DOWN: f32 = -0.02
+priv const H_FOLD_BACK: f32 = -0.12
+priv const H_FAR_LATERAL: f32 = 0.20
+priv const H_HOOK_Z: f32 = 0.04
+priv const I_FOLD_DOWN: f32 = -0.02
+priv const I_FOLD_BACK: f32 = -0.12
+priv const I_FAR_LATERAL: f32 = 0.20
+priv const I_HOOK_Z: f32 = 0.10
+priv const I_LOWER_DROP: f32 = -0.30
+
+priv fn parts_c_point(q: emberclaw.V3, wrist: emberclaw.V3) -> emberclaw.V3 {
+    let d = q.sub(wrist)
+    let progress = d.dot(PARTS_C_SHIFT.unit())
+    wrist.add(d).add(PARTS_C_SHIFT.mul(smooth(0.0, 1.20, progress)))
+}
+
+priv fn fan_weight(d: emberclaw.V3) -> f32 {
+    smooth(FAN_START, FAN_END, d.length())
+}
+
+priv fn fan_weight_gradient(d: emberclaw.V3) -> emberclaw.V3 {
+    let radius = d.length()
+    let t = std.num.clamp<f32>((radius - FAN_START) / (FAN_END - FAN_START), 0.0, 1.0)
+    let rate = if radius > FAN_START && radius < FAN_END {
+        6.0 * t * (1.0 - t) / (FAN_END - FAN_START)
+    } else { 0.0 }
+    if radius > 1.0e-6 { d.mul(rate / radius) } else { emberclaw.v3(0.0, 0.0, 0.0) }
+}
+
+priv fn sector_distance_sq(p: emberclaw.V3, a: emberclaw.V3, b: emberclaw.V3) -> f32 {
+    let edge = b.sub(a)
+    let len_sq = edge.dot(edge)
+    let t = if len_sq > 1.0e-8 { std.num.clamp<f32>(p.sub(a).dot(edge) / len_sq, 0.0, 1.0) } else { 0.0 }
+    let delta = p.sub(a.add(edge.mul(t)))
+    delta.dot(delta)
+}
+
+/// Sector interpolation assigns each 3D radial direction its own lane. Using
+/// unit directions rather than point-to-segment distance keeps the assignment
+/// constant from carpus to tip, so a falange cannot switch sectors mid-span.
+priv fn fan_sector_offset(p: emberclaw.V3, wrist: emberclaw.V3, side: f32, a: Anchors) -> f32 {
+    let fingers = emberclaw.wing_pts(side).fingers
+    let offsets: [f32; 4] = [0.17, -0.16, -0.26, -0.35]
+    let weights: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    let total = 0.0
+    let direction = p.sub(wrist).unit()
+    for i in 0..4 {
+        let tip = wing_base_point(fingers[i], side, a)
+        let delta = direction.sub(tip.sub(wrist).unit())
+        let distance = delta.dot(delta)
+        let denom = distance + 0.0004
+        weights[i] = 1.0 / (denom * denom)
+        total += weights[i]
+    }
+    let offset = 0.0
+    for i in 0..4 { offset += offsets[i] * weights[i] / total }
+    offset
+}
+
+priv fn h_sector_offset(p: emberclaw.V3, wrist: emberclaw.V3, side: f32, a: Anchors) -> f32 {
+    let fingers = emberclaw.wing_pts(side).fingers
+    let offsets: [f32; 4] = [0.06, -0.02, -0.09, -0.23]
+    let weights: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    let total = 0.0
+    for i in 0..4 {
+        let tip = parts_c_point(wing_base_point(fingers[i], side, a), wrist)
+        let distance = sector_distance_sq(p, wrist, tip)
+        let denom = distance + 0.0025
+        weights[i] = 1.0 / (denom * denom)
+        total += weights[i]
+    }
+    let offset = 0.0
+    for i in 0..4 { offset += offsets[i] * weights[i] / total }
+    offset
+}
+
+priv fn h_tip_hook(p: emberclaw.V3, wrist: emberclaw.V3, side: f32, a: Anchors) -> f32 {
+    let fingers = emberclaw.wing_pts(side).fingers
+    let offsets: [f32; 4] = [H_HOOK_Z, H_HOOK_Z, 0.035, 0.03]
+    let weights: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    let total = 0.0
+    for i in 0..4 {
+        let tip = parts_c_point(wing_base_point(fingers[i], side, a), wrist)
+        let distance_sq = sector_distance_sq(p, wrist, tip)
+        let denom = distance_sq + 0.0025
+        let lane = 1.0 / (denom * denom)
+        let tip_distance = p.sub(tip).length()
+        let near_tip = 1.0 - smooth(0.06, 0.28, tip_distance)
+        weights[i] = lane * near_tip
+        total += weights[i]
+    }
+    let hook = 0.0
+    for i in 0..4 { hook += offsets[i] * weights[i] }
+    if total > 1.0e-6 { hook / total } else { 0.0 }
+}
+
+priv fn i_sector_offset(p: emberclaw.V3, wrist: emberclaw.V3, side: f32, a: Anchors) -> f32 {
+    let fingers = emberclaw.wing_pts(side).fingers
+    let offsets: [f32; 4] = [0.19, 0.01, -0.07, -0.16]
+    let weights: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    let total = 0.0
+    for i in 0..4 {
+        let tip = parts_c_point(wing_base_point(fingers[i], side, a), wrist)
+        let distance = sector_distance_sq(p, wrist, tip)
+        let denom = distance + 0.0009
+        weights[i] = 1.0 / (denom * denom)
+        total += weights[i]
+    }
+    let offset = 0.0
+    for i in 0..4 { offset += offsets[i] * weights[i] / total }
+    offset
+}
+
+priv fn i_tip_hook(p: emberclaw.V3, wrist: emberclaw.V3, side: f32, a: Anchors) -> f32 {
+    let fingers = emberclaw.wing_pts(side).fingers
+    let weights: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    let total = 0.0
+    let hooked = 0.0
+    for i in 0..4 {
+        let tip = parts_c_point(wing_base_point(fingers[i], side, a), wrist)
+        let distance_sq = sector_distance_sq(p, wrist, tip)
+        let denom = distance_sq + 0.0016
+        let lane = 1.0 / (denom * denom)
+        let near_tip = 1.0 - smooth(0.10, 0.34, p.sub(tip).length())
+        weights[i] = lane
+        total += weights[i]
+        hooked += weights[i] * near_tip
+    }
+    if total > 1.0e-6 { I_HOOK_Z * hooked / total } else { 0.0 }
+}
+
+priv fn i_lower_weight(angle: f32, radius: f32) -> f32 {
+    let band = 1.0 - smooth(0.10, 0.25, std.f32.abs(angle - 0.20))
+    band * smooth(0.72, 1.10, radius)
+}
+
+priv fn fan_from_c(c: emberclaw.V3, wrist: emberclaw.V3, side: f32, a: Anchors) -> emberclaw.V3 {
+    let d = c.sub(wrist)
+    let radius = std.f32.sqrt(d.y * d.y + d.z * d.z)
+    let weight = fan_weight(d)
+    let angle = std.f32.atan2(d.y, -d.z) + fan_sector_offset(c, wrist, side, a) * weight
+    let radial_y = radius * std.f32.sin(angle) * (1.0 + FAN_RADIAL_GROW_Y * weight)
+    let radial_z = -radius * std.f32.cos(angle) * (1.0 + FAN_RADIAL_GROW_Z * weight)
+    wrist.add(emberclaw.v3(d.x,
+        radial_y + FAN_FOLD_DOWN * weight,
+        radial_z + FAN_FOLD_BACK * weight))
+}
+
+/// H keeps the radial sectors high while its separate lower edge stays near
+/// level. Each digit lane curls a short distance back toward the head.
+priv fn h_fan_from_c(c: emberclaw.V3, wrist: emberclaw.V3, side: f32, a: Anchors) -> emberclaw.V3 {
+    let d = c.sub(wrist)
+    let radius = std.f32.sqrt(d.y * d.y + d.z * d.z)
+    let weight = fan_weight(d)
+    let angle = std.f32.atan2(d.y, -d.z) + h_sector_offset(c, wrist, side, a) * weight
+    let lateral = if side > 0.0 { FAN_LATERAL } else { H_FAR_LATERAL }
+    let hook = h_tip_hook(c, wrist, side, a)
+    wrist.add(emberclaw.v3(d.x + lateral * weight,
+        radius * std.f32.sin(angle) + H_FOLD_DOWN * weight,
+        -radius * std.f32.cos(angle) + H_FOLD_BACK * weight + hook))
+}
+
+/// I separates all four radial lanes, turns each tip back toward the head,
+/// and lowers only the shallow rear/bottom scallop so the crest stays tall.
+priv fn i_fan_from_c(c: emberclaw.V3, wrist: emberclaw.V3, side: f32, a: Anchors) -> emberclaw.V3 {
+    let d = c.sub(wrist)
+    let radius = std.f32.sqrt(d.y * d.y + d.z * d.z)
+    let weight = fan_weight(d)
+    let angle = std.f32.atan2(d.y, -d.z) + i_sector_offset(c, wrist, side, a) * weight
+    let lateral = if side > 0.0 { FAN_LATERAL } else { I_FAR_LATERAL }
+    let hook = i_tip_hook(c, wrist, side, a)
+    let lower = i_lower_weight(angle, radius) * weight
+        * (1.0 - std.num.clamp<f32>(hook / I_HOOK_Z, 0.0, 1.0))
+    wrist.add(emberclaw.v3(d.x + lateral * weight,
+        radius * std.f32.sin(angle) + I_FOLD_DOWN * weight + I_LOWER_DROP * lower,
+        -radius * std.f32.cos(angle) + I_FOLD_BACK * weight + hook))
+}
+
+priv fn q_to_style(q: emberclaw.V3, wrist: emberclaw.V3, side: f32, a: Anchors, style: u8) -> emberclaw.V3 {
+    if style == 2u8 { return fan_from_c(q, wrist, side, a) }
+    let c = parts_c_point(q, wrist)
+    if style == 3u8 { return h_fan_from_c(c, wrist, side, a) }
+    if style == 4u8 { return i_fan_from_c(c, wrist, side, a) }
+    let d = c.sub(wrist)
+    let low = style == 1u8
+    let w = fan_weight(d)
+    let sy = if low { LOW_SHIFT_Y } else { 0.0 }
+    let sz = if low { LOW_SHIFT_Z } else { 0.0 }
+    wrist.add(fan_linear(d, w, low)).add(emberclaw.v3(0.0, sy * w, sz * w))
+}
+
+priv fn fan_style_normal(base: emberclaw.V3, q: emberclaw.V3, wrist: emberclaw.V3, side: f32, a: Anchors, style: u8) -> emberclaw.V3 {
+    let e = 0.0005
+    let jx = q_to_style(q.add(emberclaw.v3(e, 0.0, 0.0)), wrist, side, a, style)
+        .sub(q_to_style(q.sub(emberclaw.v3(e, 0.0, 0.0)), wrist, side, a, style)).mul(0.5 / e)
+    let jy = q_to_style(q.add(emberclaw.v3(0.0, e, 0.0)), wrist, side, a, style)
+        .sub(q_to_style(q.sub(emberclaw.v3(0.0, e, 0.0)), wrist, side, a, style)).mul(0.5 / e)
+    let jz = q_to_style(q.add(emberclaw.v3(0.0, 0.0, e)), wrist, side, a, style)
+        .sub(q_to_style(q.sub(emberclaw.v3(0.0, 0.0, e)), wrist, side, a, style)).mul(0.5 / e)
+    let det = jx.dot(jy.cross(jz))
+    if std.f32.abs(det) < 1.0e-5 { return base.unit() }
+    jy.cross(jz).mul(base.x).add(jz.cross(jx).mul(base.y)).add(jx.cross(jy).mul(base.z))
+        .mul(1.0 / det).unit()
+}
+
+priv fn fan_linear(v: emberclaw.V3, weight: f32, low: bool) -> emberclaw.V3 {
+    let gy = if low { LOW_GROW_Y } else { FAN_GROW_Y }
+    let gz = if low { LOW_GROW_Z } else { FAN_GROW_Z }
+    emberclaw.v3(v.x, v.y * (1.0 + gy * weight),
+        v.z * (1.0 + gz * weight))
+}
+
+priv fn fan_linear_inverse(v: emberclaw.V3, weight: f32, low: bool) -> emberclaw.V3 {
+    let gy = if low { LOW_GROW_Y } else { FAN_GROW_Y }
+    let gz = if low { LOW_GROW_Z } else { FAN_GROW_Z }
+    emberclaw.v3(v.x, v.y / (1.0 + gy * weight),
+        v.z / (1.0 + gz * weight))
+}
+
+priv fn wing_point_dispatch(p: emberclaw.V3, s: f32, a: Anchors, style: u8) -> emberclaw.V3 {
+    if style == 0u8 { return wing_point(p, s, a) }
+    if style == 1u8 { return wing_point_low(p, s, a) }
+    if style == 3u8 { return wing_point_hooked(p, s, a) }
+    if style == 4u8 { return wing_point_i(p, s, a) }
+    wing_point_fan(p, s, a)
+}
+
+pub fn wing_point(p: emberclaw.V3, s: f32, a: Anchors) -> emberclaw.V3 {
+    wing_point_style(p, s, a, 0u8)
+}
+
+pub fn wing_point_low(p: emberclaw.V3, s: f32, a: Anchors) -> emberclaw.V3 {
+    wing_point_style(p, s, a, 1u8)
+}
+
+pub fn wing_point_fan(p: emberclaw.V3, s: f32, a: Anchors) -> emberclaw.V3 {
+    wing_point_style(p, s, a, 2u8)
+}
+
+pub fn wing_point_hooked(p: emberclaw.V3, s: f32, a: Anchors) -> emberclaw.V3 {
+    wing_point_style(p, s, a, 3u8)
+}
+
+pub fn wing_point_i(p: emberclaw.V3, s: f32, a: Anchors) -> emberclaw.V3 {
+    wing_point_style(p, s, a, 4u8)
+}
+
+/// Spars are tubes (10-vertex rings) and knuckle blobs. Mapping every vertex with the
+/// direction-dependent fan lanes tears each cross-section into a wide plate near the
+/// first-digit peak. Each ring/blob instead follows the fan map of its own centre plus the
+/// map's local Jacobian, so the section stays a smooth ellipse while the spar centreline
+/// is unchanged.
+priv const SPAR_TUBES: u64 = 4
+priv const SPAR_TUBE_VERTS: u64 = 352
+priv const SPAR_RING: u64 = 10
+priv const SPAR_BLOB_START: u64 = 1408
+priv const SPAR_BLOB_VERTS: u64 = 162
+priv const SPAR_BLOB_END: u64 = 2704
+
+priv fn spar_group(k: u64, count: u64) -> (u64, u64) {
+    if count < SPAR_BLOB_END { return (k, k) }
+    if k < SPAR_BLOB_START {
+        let m = k % SPAR_TUBE_VERTS
+        if m >= 350 { return (k, k) }
+        let lo = (k / SPAR_TUBE_VERTS) * SPAR_TUBE_VERTS + (m / SPAR_RING) * SPAR_RING
+        return (lo, lo + SPAR_RING)
+    }
+    if k < SPAR_BLOB_END {
+        let lo = SPAR_BLOB_START + ((k - SPAR_BLOB_START) / SPAR_BLOB_VERTS) * SPAR_BLOB_VERTS
+        return (lo, lo + SPAR_BLOB_VERTS)
+    }
+    (k, k)
+}
+
+priv fn group_centre(src: [emberclaw.V3], lo: u64, hi: u64) -> emberclaw.V3 {
+    let c = emberclaw.v3(0.0, 0.0, 0.0)
+    for i in lo..hi { c = c.add(src[i]) }
+    c.mul(1.0 / (hi - lo).to_f32())
+}
+
+/// A ring keeps its exact source radius and is only rotated so that its axis follows the
+/// mapped spar centreline (tangent from the neighbouring ring centres). A blob is
+/// translated rigidly with the map of its centre. No Jacobian is used: the fan lanes have
+/// steep gradients that would otherwise stretch the sections into plates.
+priv fn spar_point(p: emberclaw.V3, k: u64, src: [emberclaw.V3], s: f32, a: Anchors, style: u8) -> emberclaw.V3 {
+    let g = spar_group(k, src.len())
+    if g.1 == g.0 { return wing_point_dispatch(p, s, a, style) }
+    let c = group_centre(src, g.0, g.1)
+    let qc = wing_point_dispatch(c, s, a, style)
+    // Cross-sections keep the shared affine frame map (wing_base_point), which already sets
+    // the approved spar thickness; only the fan lanes' extra distortion is removed.
+    let base_c = wing_base_point(c, s, a)
+    let offset = wing_base_point(p, s, a).sub(base_c)
+    if g.1 - g.0 == SPAR_BLOB_VERTS { return qc.add(offset) }
+    let tube = (g.0 / SPAR_TUBE_VERTS) * SPAR_TUBE_VERTS
+    let ring = (g.0 - tube) / SPAR_RING
+    let prev_c = if ring > 0u64 { group_centre(src, g.0 - SPAR_RING, g.0) } else { c }
+    let next_c = if g.0 + SPAR_RING + SPAR_RING <= tube + 350u64 { group_centre(src, g.0 + SPAR_RING, g.1 + SPAR_RING) } else { c }
+    let t0 = wing_base_point(next_c, s, a).sub(wing_base_point(prev_c, s, a))
+    let t1 = wing_point_dispatch(next_c, s, a, style).sub(wing_point_dispatch(prev_c, s, a, style))
+    if t0.length() < 1.0e-6 || t1.length() < 1.0e-6 { return qc.add(offset) }
+    qc.add(rotate_normal_to(offset, t0.unit(), t1.unit()))
+}
+
+priv fn object_points(source: [u8], wanted: str) -> Vec<emberclaw.V3> {
+    let out: Vec<emberclaw.V3> = Vec.new<emberclaw.V3>()
+    let active = ""
+    let i = 0u64
+    while i < source.len {
+        let start = i
+        while i < source.len && source[i] != 10u8 { i += 1 }
+        let end = i
+        if i < source.len { i += 1 }
+        let cend = if end > start && source[end - 1u64] == 13u8 { end - 1u64 } else { end }
+        if cend - start >= 2u64 && source[start] == 111u8 && source[start + 1u64] == 32u8 {
+            active = std.text.from_utf8_slice(source[skip_ws(source, start + 2u64, cend)..cend]) ?? ""
+        } else if active == wanted && cend - start >= 2u64 && source[start] == 118u8 && source[start + 1u64] == 32u8 {
+            out.push(triple(source, start + 2u64, cend))
+        }
+    }
+    out
+}
+
+priv fn wing_point_style(p: emberclaw.V3, s: f32, a: Anchors, style: u8) -> emberclaw.V3 {
+    let q = wing_base_point(p, s, a)
+    let wrist = if s > 0.0 { a.wrist_r } else { a.wrist_l }
+    q_to_style(q, wrist, s, a, style)
+}
+
+pub fn wing_normal(n: emberclaw.V3, s: f32, a: Anchors) -> emberclaw.V3 {
+    let wrist = if s > 0.0 { a.wrist_r } else { a.wrist_l }
+    wing_normal_style(n, wrist, s, a, false, 0u8)
+}
+
+priv fn wing_normal_style(
+    n: emberclaw.V3,
+    p: emberclaw.V3,
+    s: f32,
+    a: Anchors,
+    extend: bool,
+    style: u8,
+) -> emberclaw.V3 {
+    let sh = if s > 0.0 { a.shoulder_r } else { a.shoulder_l }
+    let el = if s > 0.0 { a.elbow_r } else { a.elbow_l }
+    let wr = if s > 0.0 { a.wrist_r } else { a.wrist_l }
+    let old_sh = if s > 0.0 { emberclaw.v3(0.180, 0.756, 0.265) } else { emberclaw.v3(-0.186, 0.760, 0.330) }
+    let old_el = if s > 0.0 { emberclaw.v3(0.615, 0.790, -0.250) } else { emberclaw.v3(-0.610, 0.790, -0.190) }
+    let old_wr = if s > 0.0 { emberclaw.v3(0.526, 0.066, 0.512) } else { emberclaw.v3(-0.454, 0.066, 0.584) }
+    let e1 = old_sh.sub(old_wr)
+    let e2 = old_el.sub(old_wr)
+    let e3 = e1.cross(e2)
+    let t1 = sh.sub(wr)
+    let t2 = el.sub(wr)
+    let t3 = t1.cross(t2)
+    let det1 = t1.dot(t2.cross(t3))
+    let c1 = n.dot(e1)
+    let c2 = n.dot(e2)
+    let c3 = n.dot(e3)
+    let base = t2.cross(t3).mul(c1 / det1)
+        .add(t3.cross(t1).mul(c2 / det1))
+        .add(t1.cross(t2).mul(c3 / det1)).unit()
+    if !extend { return base }
+    let wrist = if s > 0.0 { a.wrist_r } else { a.wrist_l }
+    let q = wing_base_point(p, s, a)
+    if style == 2u8 || style == 3u8 || style == 4u8 { return fan_style_normal(base, q, wrist, s, a, style) }
+    let low = style == 1u8
+    let d0 = q.sub(wrist)
+    let old_axis = PARTS_C_SHIFT.unit()
+    let old_progress = d0.dot(old_axis)
+    let old_t = std.num.clamp<f32>(old_progress / 1.20, 0.0, 1.0)
+    let old_rate = if old_progress > 0.0 && old_progress < 1.20 {
+        6.0 * old_t * (1.0 - old_t) / 1.20
+    } else { 0.0 }
+    let old_gradient = old_axis.mul(old_rate)
+    let c = parts_c_point(q, wrist)
+    let d = c.sub(wrist)
+    let w = fan_weight(d)
+    let grad = fan_weight_gradient(d)
+    let gy = if low { LOW_GROW_Y } else { FAN_GROW_Y }
+    let gz = if low { LOW_GROW_Z } else { FAN_GROW_Z }
+    let shift_y = if low { LOW_SHIFT_Y } else { 0.0 }
+    let shift_z = if low { LOW_SHIFT_Z } else { 0.0 }
+    let u = emberclaw.v3(0.0, gy * d.y + shift_y, gz * d.z + shift_z)
+    let old_denominator = 1.0 + old_gradient.dot(PARTS_C_SHIFT)
+    let after_parts_c = if old_denominator <= 0.01 { base }
+        else { base.sub(old_gradient.mul(PARTS_C_SHIFT.dot(base) / old_denominator)) }
+    let inv_base = fan_linear_inverse(after_parts_c, w, low)
+    let inv_grad = fan_linear_inverse(grad, w, low)
+    let denominator = 1.0 + grad.dot(fan_linear_inverse(u, w, low))
+    if denominator <= 0.01 { return inv_base.unit() }
+    inv_base.sub(inv_grad.mul(u.dot(inv_base) / denominator)).unit()
+}
+
+priv fn plate_poses(source: [u8], name: str, surface: [emberclaw.V3], body_n: [emberclaw.V3]) -> Vec<PlatePose> {
+    let mode = ""
+    let global_vertex = 0u64
+    let base = 0u64
+    let points: Vec<emberclaw.V3> = Vec.new<emberclaw.V3>()
+    let source_n: Vec<emberclaw.V3> = Vec.new<emberclaw.V3>()
+    let parent: Vec<u32> = Vec.new<u32>()
+    let i = 0u64
+    while i < source.len {
+        let start = i
+        while i < source.len && source[i] != 10u8 { i += 1 }
+        let end = i
+        if i < source.len { i += 1 }
+        let cend = if end > start && source[end - 1u64] == 13u8 { end - 1u64 } else { end }
+        let len = cend - start
+        if len >= 2u64 && source[start] == 111u8 && source[start + 1u64] == 32u8 {
+            let a = skip_ws(source, start + 2u64, cend)
+            mode = std.text.from_utf8_slice(source[a..cend]) ?? ""
+            if mode == name { base = global_vertex }
+        } else if mode == name && len >= 2u64 && source[start] == 118u8 && source[start + 1u64] == 32u8 {
+            points.push(triple(source, start + 2u64, cend))
+            parent.push(points.len().to_u32() - 1u32)
+            global_vertex += 1u64
+        } else if len >= 2u64 && source[start] == 118u8 && source[start + 1u64] == 32u8 {
+            global_vertex += 1u64
+        } else if mode == name && len >= 2u64 && source[start] == 102u8 && source[start + 1u64] == 32u8 {
+            let first = skip_ws(source, start + 2u64, cend)
+            let first_end = token_end(source, first, cend)
+            if first < first_end {
+                let first_local = face_index(source, first, first_end) - base
+                let token_start = skip_ws(source, first_end, cend)
+                let token_end_1 = token_end(source, token_start, cend)
+                if token_start < token_end_1 {
+                    let local = face_index(source, token_start, token_end_1) - base
+                    uf_join(mut parent, first_local, local)
+                    let token_start_2 = skip_ws(source, token_end_1, cend)
+                    let token_end_2 = token_end(source, token_start_2, cend)
+                    if token_start_2 < token_end_2 {
+                        uf_join(mut parent, first_local, face_index(source, token_start_2, token_end_2) - base)
+                    }
+                    let scan = token_end_2
+                    while scan < cend {
+                        let a = skip_ws(source, scan, cend)
+                        if a >= cend { break }
+                        let b = token_end(source, a, cend)
+                        uf_join(mut parent, first_local, face_index(source, a, b) - base)
+                        scan = b
+                    }
+                }
+            }
+        } else if mode == name && len >= 3u64 && source[start] == 118u8 && source[start + 1u64] == 110u8
+            && source[start + 2u64] == 32u8 {
+            source_n.push(triple(source, start + 3u64, cend).unit())
+        }
+    }
+    let poses: Vec<PlatePose> = Vec.with_capacity<PlatePose>(points.len())
+    let centers: Vec<emberclaw.V3> = Vec.filled<emberclaw.V3>(points.len(), emberclaw.v3(0.0, 0.0, 0.0))
+    let counts: Vec<f32> = Vec.filled<f32>(points.len(), 0.0)
+    let normal_sums: Vec<emberclaw.V3> = Vec.filled<emberclaw.V3>(points.len(), emberclaw.v3(0.0, 0.0, 0.0))
+    for i in 0..points.len() {
+        let root = uf_root(parent.view_of(), i)
+        centers[root] = centers[root].add(points[i])
+        counts[root] += 1.0
+        if i < source_n.len() { normal_sums[root] = normal_sums[root].add(source_n[i]) }
+    }
+    for i in 0..points.len() {
+        let root = uf_root(parent.view_of(), i)
+        let center = centers[root].mul(1.0 / counts[root])
+        let n0 = if normal_sums[root].length() > 1.0e-5 { normal_sums[root].unit() } else { emberclaw.v3(0.0, 1.0, 0.0) }
+        let index = nearest_index(center, surface)
+        let target = if surface.len == 0 { center } else {
+            let n1 = if index < body_n.len() { body_n[index].unit() } else { center.sub(surface[index]).unit() }
+            surface[index].add(n1.mul(0.003))
+        }
+        let n1 = if surface.len == 0 { n0 } else if index < body_n.len() { body_n[index].unit() } else { center.sub(surface[index]).unit() }
+        poses.push(PlatePose { center_from: center, center_to: target, normal_from: n0, normal_to: n1 })
+    }
+    poses
+}
+
+pub fn rotate_normal_to(v: emberclaw.V3, from: emberclaw.V3, to: emberclaw.V3) -> emberclaw.V3 {
+    let axis_raw = from.cross(to)
+    let sine = axis_raw.length()
+    let cosine = std.num.clamp<f32>(from.dot(to), -1.0, 1.0)
+    if sine < 1.0e-6 {
+        if cosine > 0.0 {
+            v
+        } else {
+            let seed = if std.f32.abs(from.x) < 0.8 { emberclaw.v3(1.0, 0.0, 0.0) } else { emberclaw.v3(0.0, 1.0, 0.0) }
+            let axis = from.cross(seed).unit()
+            axis.mul(2.0 * axis.dot(v)).sub(v)
+        }
+    } else {
+        let axis = axis_raw.mul(1.0 / sine)
+        v.mul(cosine).add(axis.cross(v).mul(sine)).add(axis.mul(axis.dot(v) * (1.0 - cosine)))
+    }
+}
+
+priv fn place_plate(p: emberclaw.V3, pose: PlatePose) -> emberclaw.V3 {
+    pose.center_to.add(rotate_normal_to(p.sub(pose.center_from), pose.normal_from, pose.normal_to))
+}
+
+/// Preserve all non-position OBJ text, faces, UVs, groups and index ordering.
+/// Plate projection uses caller-provided v5 body sample points.
+pub fn adapt_bytes(source: [u8], anchors: Anchors, surface: [emberclaw.V3], normals: [emberclaw.V3]) -> Vec<u8> {
+    adapt_bytes_style(source, anchors, surface, normals, 0u8)
+}
+
+pub fn adapt_bytes_low(source: [u8], anchors: Anchors, surface: [emberclaw.V3], normals: [emberclaw.V3]) -> Vec<u8> {
+    adapt_bytes_style(source, anchors, surface, normals, 1u8)
+}
+
+pub fn adapt_bytes_fan(source: [u8], anchors: Anchors, surface: [emberclaw.V3], normals: [emberclaw.V3]) -> Vec<u8> {
+    adapt_bytes_style(source, anchors, surface, normals, 2u8)
+}
+
+pub fn adapt_bytes_hooked(source: [u8], anchors: Anchors, surface: [emberclaw.V3], normals: [emberclaw.V3]) -> Vec<u8> {
+    adapt_bytes_style(source, anchors, surface, normals, 3u8)
+}
+
+pub fn adapt_bytes_i(source: [u8], anchors: Anchors, surface: [emberclaw.V3], normals: [emberclaw.V3]) -> Vec<u8> {
+    adapt_bytes_style(source, anchors, surface, normals, 4u8)
+}
+
+priv fn adapt_bytes_style(
+    source: [u8],
+    anchors: Anchors,
+    surface: [emberclaw.V3],
+    normals: [emberclaw.V3],
+    style: u8,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(source.len() + 256u64)
+    let torso_poses = plate_poses(source, "torso_plates", surface, normals)
+    let neck_poses = plate_poses(source, "neck_plates", surface, normals)
+    let thigh_poses = plate_poses(source, "thigh_scutes", surface, normals)
+    let mode = ""
+    let wing_side = 1.0f32
+    let wing_positions: Vec<emberclaw.V3> = Vec.new<emberclaw.V3>()
+    let spar_source: Vec<emberclaw.V3> = Vec.new<emberclaw.V3>()
+    let wing_normal_index = 0u64
+    let torso_normal_index = 0u64
+    let global_vertex = 0u64
+    let plate_base = 0u64
+    let i = 0u64
+    while i < source.len {
+        let start = i
+        while i < source.len && source[i] != 10u8 { i += 1 }
+        let end = i
+        if i < source.len { i += 1 }
+        let raw_end = i
+        let content_end = if end > start && source[end - 1u64] == 13u8 { end - 1u64 } else { end }
+        let len = content_end - start
+        if len >= 2u64 && source[start] == 111u8 && source[start + 1u64] == 32u8 {
+            let a = skip_ws(source, start + 2u64, content_end)
+            mode = std.text.from_utf8_slice(source[a..content_end]) ?? ""
+            wing_side = side(mode)
+            wing_positions.clear()
+            spar_source = if style == 2u8 && mode.ends_with("_bones") { object_points(source, mode) } else { Vec.new<emberclaw.V3>() }
+            wing_normal_index = 0u64
+            torso_normal_index = 0u64
+            if mode == "torso_plates" || mode == "neck_plates" || mode == "thigh_scutes" {
+                plate_base = global_vertex
+            }
+            out.push_bytes(source[start..raw_end])
+        } else if len >= 2u64 && source[start] == 118u8 && source[start + 1u64] == 32u8 {
+            let p = triple(source, start + 2u64, content_end)
+            if is_wing(mode) { wing_positions.push(p) }
+            let q = if is_wing(mode) {
+                let extend = is_distal_fan(mode)
+                if extend && spar_source.len() > 0u64 { spar_point(p, wing_positions.len() - 1u64, spar_source.view_of(), wing_side, anchors, style) } else if extend { wing_point_dispatch(p, wing_side, anchors, style) } else { wing_base_point(p, wing_side, anchors) }
+            }
+                else if mode == "torso_plates" {
+                    place_plate(p, torso_poses[global_vertex - plate_base])
+                }
+                else if mode == "neck_plates" {
+                    place_plate(p, neck_poses[global_vertex - plate_base])
+                }
+                else if mode == "thigh_scutes" {
+                    place_plate(p, thigh_poses[global_vertex - plate_base])
+                }
+                else if mode == "head" || mode.starts_with("eye_") || mode.starts_with("pupil_")
+                    || mode == "jaw" || mode.starts_with("teeth_") || mode == "horns" || mode == "eyelids" { p }
+                else { p }
+            out.push_str("v ${q.x} ${q.y} ${q.z}\n")
+            global_vertex += 1u64
+        } else if len >= 3u64 && source[start] == 118u8 && source[start + 1u64] == 110u8
+            && source[start + 2u64] == 32u8 && is_wing(mode) {
+            // Affine transport does not substantially rotate local normals; normalize.
+            let extend = is_distal_fan(mode)
+            let p = if wing_normal_index < wing_positions.len() { wing_positions[wing_normal_index] }
+                else { if wing_side > 0.0 { anchors.wrist_r } else { anchors.wrist_l } }
+            let n = wing_normal_style(triple(source, start + 3u64, content_end), p, wing_side, anchors, extend, style)
+            wing_normal_index += 1u64
+            out.push_str("vn ${n.x} ${n.y} ${n.z}\n")
+        } else if len >= 3u64 && source[start] == 118u8 && source[start + 1u64] == 110u8
+            && source[start + 2u64] == 32u8 && mode == "torso_plates" {
+            let pose = torso_poses[torso_normal_index]
+            let n0 = triple(source, start + 3u64, content_end)
+            let n = rotate_normal_to(n0, pose.normal_from, pose.normal_to).unit()
+            torso_normal_index += 1u64
+            out.push_str("vn ${n.x} ${n.y} ${n.z}\n")
+        } else {
+            out.push_bytes(source[start..raw_end])
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn write_adapted(source_path: str, out_path: str, anchors: Anchors, surface: [emberclaw.V3], normals: [emberclaw.V3]) -> ()
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let source = std.sys.Fs.read(source_path)?
+    let out = adapt_bytes(source.view_of(), anchors, surface, normals)
+    std.sys.Fs.write_atomic(out_path, out.view_of())?
+}

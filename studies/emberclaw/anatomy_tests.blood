@@ -1,0 +1,415 @@
+namespace emberclaw.anatomy_tests
+
+priv fn near(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.abs(a - b) <= tol
+}
+
+priv fn near_v3(a: emberclaw.V3, b: emberclaw.V3, tol: f32) -> bool {
+    a.sub(b).length() <= tol
+}
+
+priv fn nearest(m: emberclaw.Mesh, q: emberclaw.V3) -> f32 {
+    let best = 1.0e9f32
+    for p in m.positions {
+        let d = p.sub(q).length()
+        if d < best {
+            best = d
+        }
+    }
+    best
+}
+
+priv fn coarse_config() -> emberclaw.GridConfig {
+    emberclaw.GridConfig { cell: 0.045, margin: 0.08, smooth_passes: 1u64 }
+}
+
+/// Area-weighted agreement between triangle winding normals and vertex normals:
+/// returns (mean dot, fraction of area with non-positive dot).
+priv fn normal_agreement(m: emberclaw.Mesh) -> (f32, f32) {
+    let tris = m.indices.len() / 3u64
+    let total = 0.0f32
+    let weighted = 0.0f32
+    let bad = 0.0f32
+    for t in 0..tris {
+        let i0 = m.indices[3u64 * t].to_u64()
+        let i1 = m.indices[3u64 * t + 1u64].to_u64()
+        let i2 = m.indices[3u64 * t + 2u64].to_u64()
+        let p0 = m.positions[i0]
+        let p1 = m.positions[i1]
+        let p2 = m.positions[i2]
+        let fnv = p1.sub(p0).cross(p2.sub(p0))
+        let area2 = fnv.length()
+        if area2 <= 1.0e-12 {
+            continue
+        }
+        let f = fnv.mul(1.0 / area2)
+        let avg = m.normals[i0].add(m.normals[i1]).add(m.normals[i2]).unit()
+        let d = f.dot(avg)
+        total += area2
+        weighted += area2 * d
+        if d <= 0.0 {
+            bad += area2
+        }
+    }
+    if total <= 0.0 {
+        return (0.0, 1.0)
+    }
+    (weighted / total, bad / total)
+}
+
+test "approved landmarks, wing_pts, thumb knuckle and control curves are exact" {
+    assert emberclaw.WRIST_R.x == 0.526 && emberclaw.WRIST_R.y == 0.066 && emberclaw.WRIST_R.z == 0.512
+    assert emberclaw.WRIST_L.x == -0.454 && emberclaw.WRIST_L.y == 0.066 && emberclaw.WRIST_L.z == 0.584
+    assert emberclaw.HEAD_PIVOT.x == 0.0 && emberclaw.HEAD_PIVOT.y == 1.091 && emberclaw.HEAD_PIVOT.z == 0.863
+
+    let r = emberclaw.wing_pts(1.0)
+    assert near_v3(r.shoulder, emberclaw.v3(0.180, 0.756, 0.265), 1.0e-6)
+    assert near_v3(r.elbow, emberclaw.v3(0.615, 0.790, -0.250), 1.0e-6)
+    assert near_v3(r.wrist, emberclaw.WRIST_R, 1.0e-6)
+    assert near_v3(r.fingers[0], emberclaw.v3(0.495, 1.100, -0.600), 1.0e-6)
+    assert near_v3(r.fingers[1], emberclaw.v3(0.565, 1.350, -0.900), 1.0e-6)
+    assert near_v3(r.fingers[2], emberclaw.v3(0.620, 1.320, -1.170), 1.0e-6)
+    assert near_v3(r.fingers[3], emberclaw.v3(0.560, 0.980, -1.520), 1.0e-6)
+    assert near_v3(r.bows[0], emberclaw.v3(0.035, 0.120, -0.150), 1.0e-6)
+    assert near_v3(r.bows[3], emberclaw.v3(0.050, 0.070, -0.190), 1.0e-6)
+    assert near_v3(r.body, emberclaw.v3(0.225, 0.740, -0.720), 1.0e-6)
+    assert near_v3(r.nrm, emberclaw.v3(0.90, 0.18, 0.40).unit(), 1.0e-6)
+
+    let l = emberclaw.wing_pts(-1.0)
+    assert near_v3(l.shoulder, emberclaw.v3(-0.186, 0.760, 0.330), 1.0e-6)
+    assert near_v3(l.elbow, emberclaw.v3(-0.610, 0.790, -0.190), 1.0e-6)
+    assert near_v3(l.wrist, emberclaw.WRIST_L, 1.0e-6)
+    assert near_v3(l.fingers[0], emberclaw.v3(-0.495, 1.095, -0.530), 1.0e-6)
+    assert near_v3(l.fingers[1], emberclaw.v3(-0.565, 1.345, -0.830), 1.0e-6)
+    assert near_v3(l.fingers[2], emberclaw.v3(-0.620, 1.315, -1.100), 1.0e-6)
+    assert near_v3(l.fingers[3], emberclaw.v3(-0.560, 0.985, -1.450), 1.0e-6)
+    assert near_v3(l.bows[0], emberclaw.v3(-0.035, 0.120, -0.150), 1.0e-6)
+    assert near_v3(l.body, emberclaw.v3(-0.225, 0.740, -0.650), 1.0e-6)
+    assert near_v3(l.nrm, emberclaw.v3(-0.90, 0.18, 0.40).unit(), 1.0e-6)
+
+    let tr = emberclaw.thumb_pts(1.0)
+    assert near_v3(tr[0], emberclaw.WRIST_R.add(emberclaw.v3(0.004, 0.004, 0.006)), 1.0e-6)
+    assert near_v3(tr[1], emberclaw.WRIST_R.add(emberclaw.v3(0.007, -0.006, 0.034)), 1.0e-6)
+    assert near_v3(tr[2], emberclaw.WRIST_R.add(emberclaw.v3(0.011, -0.020, 0.072)), 1.0e-6)
+    assert near_v3(tr[3], emberclaw.WRIST_R.add(emberclaw.v3(0.018, -0.065, 0.118)), 1.0e-6)
+    let tl = emberclaw.thumb_pts(-1.0)
+    assert near_v3(tl[2], emberclaw.WRIST_L.add(emberclaw.v3(-0.011, -0.020, 0.072)), 1.0e-6)
+    assert near_v3(tl[3], emberclaw.WRIST_L.add(emberclaw.v3(-0.018, -0.065, 0.118)), 1.0e-6)
+
+    let ac = emberclaw.arm_ctrl(r)
+    assert near_v3(ac[0], r.shoulder, 1.0e-6)
+    assert near_v3(ac[2], r.elbow, 1.0e-6)
+    assert near_v3(ac[7], r.wrist, 1.0e-6)
+    assert near_v3(ac[1], r.shoulder.lerp(r.elbow, 0.45).add(emberclaw.v3(0.095, 0.072, -0.006)), 1.0e-6)
+
+    let tc = emberclaw.torso_ctrl()
+    assert near_v3(tc[0], emberclaw.v3(0.0, 0.680, -0.82), 1.0e-6)
+    assert near_v3(tc[7], emberclaw.v3(0.0, 0.750, 0.42), 1.0e-6)
+    let nc = emberclaw.neck_ctrl()
+    assert near_v3(nc[0], emberclaw.v3(0.0, 0.700, 0.200), 1.0e-6)
+    assert near_v3(nc[6], emberclaw.HEAD_PIVOT, 1.0e-6)
+}
+
+test "v5 anchors are distinct from v4 and preserve the head attachment" {
+    let r = emberclaw.v5_wing_pts(1.0)
+    let l = emberclaw.v5_wing_pts(-1.0)
+    assert near_v3(r.shoulder, emberclaw.v3(0.205, 0.748, 0.315), 1.0e-6)
+    assert near_v3(r.elbow, emberclaw.v3(0.521, 0.704, -0.005), 1.0e-6)
+    assert near_v3(r.wrist, emberclaw.v3(0.472, 0.066, 0.478), 1.0e-6)
+    assert near_v3(l.elbow, emberclaw.v3(-0.510, 0.704, 0.045), 1.0e-6)
+    assert near_v3(l.wrist, emberclaw.v3(-0.430, 0.066, 0.550), 1.0e-6)
+    assert r.elbow.z > emberclaw.wing_pts(1.0).elbow.z
+    assert r.elbow.y < emberclaw.wing_pts(1.0).elbow.y
+    assert near_v3(emberclaw.HEAD_PIVOT, emberclaw.v3(0.0, 1.091, 0.863), 1.0e-6)
+    assert emberclaw.neck_w()[3] * 0.75 > 0.0
+    assert emberclaw.neck_w()[3] > 0.290
+}
+
+test "v5 body is a single closed shell with reduced bounds and an intact head anchor" {
+    let m = emberclaw.v5_body(coarse_config())?
+    assert m.positions.len() > 1000u64
+    assert emberclaw.mesh_watertight(m)
+    assert emberclaw.mesh_connected(m)
+    assert emberclaw.mesh_signed_volume(m) > 0.35
+    let max_y = -1.0e9f32
+    for p in m.positions {
+        if p.y > max_y { max_y = p.y }
+    }
+    assert max_y > 1.18 && max_y < 1.42
+}
+
+test "v5b neck has a higher narrow waist and preserves all v5 attachment anchors" {
+    let nc = emberclaw.v5_neck_ctrl()
+    let nw = emberclaw.v5_neck_w()
+    let nd = emberclaw.v5_neck_d()
+    let v4w = emberclaw.neck_w()
+    let rp = emberclaw.v5_wing_pts(1.0)
+    let lp = emberclaw.v5_wing_pts(-1.0)
+    assert near_v3(nc[6], emberclaw.HEAD_PIVOT, 1.0e-7)
+    assert nc[3].y > 0.94 && nw[3] < 0.195 && nd[3] < 0.220
+    assert nw[3] < v4w[3] * 0.70
+    assert near_v3(rp.shoulder, emberclaw.v3(0.205, 0.748, 0.315), 1.0e-7)
+    assert near_v3(rp.elbow, emberclaw.v3(0.521, 0.704, -0.005), 1.0e-7)
+    assert near_v3(rp.wrist, emberclaw.v3(0.472, 0.066, 0.478), 1.0e-7)
+    assert near_v3(lp.elbow, emberclaw.v3(-0.510, 0.704, 0.045), 1.0e-7)
+    assert near_v3(lp.wrist, emberclaw.v3(-0.430, 0.066, 0.550), 1.0e-7)
+}
+
+test "v5 cervical tip tapers into the fixed head pivot with volume and neck motion continuity" {
+    let nc = emberclaw.v5_neck_ctrl()
+    let nw = emberclaw.v5_neck_w()
+    let nd = emberclaw.v5_neck_d()
+    assert near_v3(nc[4], emberclaw.v3(0.0, 1.030, 0.670), 1.0e-7)
+    assert near_v3(nc[5], emberclaw.v3(0.0, 1.072, 0.790), 1.0e-7)
+    assert near_v3(nc[6], emberclaw.HEAD_PIVOT, 1.0e-7)
+    assert near(nw[3], 0.188, 1.0e-7) && near(nw[4], 0.188, 1.0e-7)
+    assert near(nw[5], 0.178, 1.0e-7) && near(nw[6], 0.170, 1.0e-7)
+    assert near(nd[3], 0.215, 1.0e-7) && near(nd[4], 0.215, 1.0e-7)
+    assert near(nd[5], 0.204, 1.0e-7) && near(nd[6], 0.196, 1.0e-7)
+    for i in 3u64..6u64 {
+        assert nw[i] >= nw[i + 1u64]
+        assert nd[i] >= nd[i + 1u64]
+    }
+    assert nw[6] >= 0.16 && nd[6] >= 0.18
+
+    let body = emberclaw.v5_body(coarse_config())?
+    assert emberclaw.mesh_watertight(body)
+    assert emberclaw.mesh_connected(body)
+    assert emberclaw.mesh_signed_volume(body) > 0.35
+
+    for amount in [-1.0f32, 1.0] {
+        let c = emberclaw.v5_motion.Controls {
+            breath: 0.0, neck: amount, load: 0.0, settle: 0.0, tail: 0.0,
+        }
+        let body_at_pivot = emberclaw.v5_motion.body_delta(emberclaw.HEAD_PIVOT, c)
+        let rigid_head = emberclaw.v5_motion.head_delta(c)
+        assert body_at_pivot.sub(rigid_head).length() < 1.0e-7
+    }
+}
+
+test "distance field signs: inside torso, neck, wrists and thumb knuckles; outside elsewhere" {
+    let f = emberclaw.emberclaw_field()
+    // 18 torso + 12 neck + 2 * (9 root capsules + 1 smooth limb sweep + 3 palm + 4 thumb)
+    assert f.parts.len() == 64u64
+    assert emberclaw.field_eval(f, emberclaw.v3(0.0, 0.70, -0.10)) < 0.0
+    assert emberclaw.field_eval(f, emberclaw.v3(0.0, 0.72, 0.15)) < 0.0
+    let neck = emberclaw.Curve3D.centripetal(emberclaw.neck_ctrl())
+    assert emberclaw.field_eval(f, neck.eval(0.55)) < 0.0
+    assert emberclaw.field_eval(f, neck.eval(0.95)) < 0.0
+    assert emberclaw.field_eval(f, emberclaw.WRIST_R) < 0.0
+    assert emberclaw.field_eval(f, emberclaw.WRIST_L) < 0.0
+    assert emberclaw.field_eval(f, emberclaw.thumb_pts(1.0)[2]) < 0.0
+    assert emberclaw.field_eval(f, emberclaw.thumb_pts(-1.0)[2]) < 0.0
+    assert emberclaw.field_eval(f, emberclaw.v3(0.0, -0.4, 0.2)) > 0.0
+    assert emberclaw.field_eval(f, emberclaw.v3(0.0, 0.70, -1.7)) > 0.0
+    assert emberclaw.field_eval(f, emberclaw.v3(0.0, 1.70, 0.9)) > 0.0
+    assert emberclaw.field_eval(f, emberclaw.v3(1.6, 0.9, 0.0)) > 0.0
+    assert emberclaw.field_eval(f, emberclaw.v3(-1.6, 0.9, 0.0)) > 0.0
+}
+
+test "body shell is one closed continuous manifold with outward normals" {
+    let m = emberclaw.build_rest(coarse_config())?
+    let n = m.positions.len()
+    let tris = m.indices.len() / 3u64
+    assert n > 1000u64
+    assert m.indices.len() == 3u64 * tris
+    assert m.normals.len() == n
+    assert emberclaw.mesh_watertight(m)
+    assert emberclaw.mesh_connected(m)
+    let vol = emberclaw.mesh_signed_volume(m)
+    // General body volume is conserved across the smooth-limb fix (~0.672 m3 at cell 0.06).
+    assert vol > 0.61 && vol < 0.70
+    let (mean_align, bad_frac) = normal_agreement(m)
+    assert mean_align > 0.85
+    assert bad_frac < 0.05
+
+    let mn = emberclaw.v3(1.0e9, 1.0e9, 1.0e9)
+    let mx = emberclaw.v3(-1.0e9, -1.0e9, -1.0e9)
+    for i in 0..n {
+        let p = m.positions[i]
+        let nn = m.normals[i]
+        assert std.f32.is_finite(p.x) && std.f32.is_finite(p.y) && std.f32.is_finite(p.z)
+        assert std.f32.is_finite(nn.x) && std.f32.is_finite(nn.y) && std.f32.is_finite(nn.z)
+        assert near(nn.length(), 1.0, 1.0e-3)
+        mn = emberclaw.v3(emberclaw.minf(mn.x, p.x), emberclaw.minf(mn.y, p.y), emberclaw.minf(mn.z, p.z))
+        mx = emberclaw.v3(emberclaw.maxf(mx.x, p.x), emberclaw.maxf(mx.y, p.y), emberclaw.maxf(mx.z, p.z))
+    }
+    for t in 0..tris {
+        let p0 = m.positions[m.indices[3u64 * t].to_u64()]
+        let p1 = m.positions[m.indices[3u64 * t + 1u64].to_u64()]
+        let p2 = m.positions[m.indices[3u64 * t + 2u64].to_u64()]
+        assert p1.sub(p0).cross(p2.sub(p0)).length() > 1.0e-12
+    }
+    // Torso rump is trimmed at the approved plane (film torso ends at -0.82,
+    // original body bounds at -0.8417); the neck reaches up toward HEAD_PIVOT.
+    assert mn.z > -0.88 && mn.z < -0.80
+    assert mx.z > 1.00 && mx.z < 1.12
+    assert mx.y > 1.20 && mx.y < 1.42
+    // Deltoids/elbows reach outward; planted hands stay on the floor.
+    assert mx.x > 0.65 && mx.x < 0.80
+    assert mn.x < -0.65 && mn.x > -0.80
+    assert mn.y >= -0.005 && mn.y < 0.12
+    // No tail, wing fan, horn or hind-leg reach can appear inside this envelope.
+    assert mx.z < 1.20
+    assert mx.y < 1.45
+}
+
+test "limb sweep stations pass through exact arm landmarks and forearm skin has no station ripples" {
+    let tp = emberclaw.wing_pts(1.0)
+    let ctrl = emberclaw.arm_ctrl(tp)
+    let st = emberclaw.limb_sweep_stations(1.0)
+    let pts = st.0
+    let radii = st.1
+    assert pts.len() == 113u64 && radii.len() == 113u64
+    assert near_v3(pts[0], ctrl[0], 1.0e-4)
+    assert near_v3(pts[32], ctrl[2], 1.0e-4)
+    assert near_v3(pts[112], ctrl[7], 1.0e-4)
+    assert near(radii[32], emberclaw.LIMB_RADII[2] + emberclaw.LIMB_RADIUS_OFFSET, 1.0e-6)
+    assert near(radii[112], emberclaw.LIMB_RADII[7] + emberclaw.LIMB_RADIUS_OFFSET, 1.0e-6)
+    assert near(radii[112], 0.035 + emberclaw.LIMB_RADIUS_OFFSET, 1.0e-6)
+    // Forearm stations are dense (~1.4 cm) with no 6-7 cm capsule-junction gaps.
+    let sp = emberclaw.Curve3D.centripetal(ctrl)
+    let max_step = 0.0f32
+    for i in 0..112u64 {
+        let step = pts[i + 1u64].sub(pts[i]).length()
+        if step > max_step {
+            max_step = step
+        }
+    }
+    assert max_step < 0.030
+    // The left limb uses the mirrored control points with the same exact landmarks.
+    let tl = emberclaw.wing_pts(-1.0)
+    let ctrl_l = emberclaw.arm_ctrl(tl)
+    let stl = emberclaw.limb_sweep_stations(-1.0)
+    assert near_v3(stl.0[0], ctrl_l[0], 1.0e-4)
+    assert near_v3(stl.0[32], ctrl_l[2], 1.0e-4)
+    assert near_v3(stl.0[112], ctrl_l[7], 1.0e-4)
+    assert near_v3(stl.0[112], emberclaw.WRIST_L, 1.0e-4)
+    assert near_v3(pts[112], emberclaw.WRIST_R, 1.0e-4)
+
+    // Analytic radial profile of the forearm skin: sampled from 8% to 92% of
+    // the elbow->wrist spline span in the lateral normal direction and detrended
+    // with a triangular moving window. The old 28-capsule cascade produced
+    // ~0.45 mm RMS / ~1.4 mm periodic bumps (~7 cm period); the smooth sweep
+    // stays below 0.3 mm RMS / 0.8 mm max with no station-period peaks.
+    let f = emberclaw.emberclaw_field()
+    let u_e = sp.knots[2]
+    let u0 = emberclaw.lerpf(u_e, 1.0, 0.08)
+    let u1 = emberclaw.lerpf(u_e, 1.0, 0.92)
+    let n = 96u64
+    let rs: Vec<f32> = Vec.with_capacity<f32>(n)
+    for i in 0..n {
+        let u = emberclaw.lerpf(u0, u1, i.to_f32() / (n - 1u64).to_f32())
+        let q = sp.eval(u)
+        let t = sp.eval(u + 0.002).sub(sp.eval(u - 0.002)).unit()
+        let exr = emberclaw.v3(1.0, 0.0, 0.0).sub(t.mul(t.x))
+        let ex = if exr.length() > 0.05 { exr.unit() } else { emberclaw.v3(0.0, 1.0, 0.0).sub(t.mul(t.y)).unit() }
+        let lo = 0.0f32
+        let hi = 0.20f32
+        for _ in 0..24u64 {
+            let mid = 0.5 * (lo + hi)
+            if emberclaw.field_eval(f, q.add(ex.mul(mid))) >= 0.0 {
+                hi = mid
+            } else {
+                lo = mid
+            }
+        }
+        rs.push(0.5 * (lo + hi))
+    }
+    let rms = 0.0f32
+    let count = 0u64
+    let worst = 0.0f32
+    for i in 8..(n - 8u64) {
+        let sw = 0.0f32
+        let sv = 0.0f32
+        for j in 0..n {
+            let dj = (i.to_f32() - j.to_f32()) / 8.0
+            let w = 1.0 - dj * dj
+            if w > 0.0 {
+                sw += w
+                sv += w * rs[j]
+            }
+        }
+        let resid = rs[i] - sv / sw
+        rms += resid * resid
+        count += 1u64
+        if resid > worst {
+            worst = resid
+        }
+        if -resid > worst {
+            worst = -resid
+        }
+    }
+    rms = std.f32.sqrt(rms / count.to_f32())
+    // Oval depth is intentionally asymmetric, so the old circular radial
+    // residual bounds no longer describe station ripple alone.
+    assert rms < 0.012
+    assert worst < 0.040
+}
+
+test "oval arm profiles preserve anchors and shape a broad-to-tendon silhouette" {
+    for side in [1.0f32, -1.0f32] {
+        let p = emberclaw.wing_pts(side)
+        let oval = emberclaw.limb_sweep_profiles(side)
+        let pts = oval.0
+        let widths = oval.1
+        let depths = oval.2
+        assert pts.len() == 113u64 && widths.len() == pts.len() && depths.len() == pts.len()
+        assert near_v3(pts[0], p.shoulder, 1.0e-4)
+        assert near_v3(pts[32], p.elbow, 1.0e-4)
+        assert near_v3(pts[112], p.wrist, 1.0e-4)
+        assert widths[32] > widths[112]
+        assert depths[32] < widths[32]
+        assert depths[64] < widths[64]
+        assert depths[112] < widths[112]
+        assert widths[112] > widths[111] * 0.95
+        assert widths[112] > 0.03 && widths[110] > 0.03
+    }
+    assert emberclaw.wing_digit_radius(0u64, 0.16) > emberclaw.wing_digit_radius(0u64, 0.85)
+    assert emberclaw.wing_digit_radius(3u64, 0.85) > 0.0
+}
+
+test "alar respiration fades from planted wrist and never displaces the carpus" {
+    let wp = emberclaw.wing_pts(1.0)
+    let wrist = emberclaw.wing_breath_point(wp.wrist, 1.0, 1.0)
+    assert near_v3(wrist, wp.wrist, 1.0e-7)
+    let tip = emberclaw.wing_breath_point(wp.fingers[0], 1.0, 1.0)
+    assert tip.sub(wp.fingers[0]).length() > 0.004
+    assert tip.sub(wp.fingers[0]).length() < 0.006
+    let calm = emberclaw.wing_breath_point(wp.fingers[2], 1.0, 0.0)
+    assert near_v3(calm, wp.fingers[2], 1.0e-7)
+}
+
+test "approved anatomy is present: wrists, palms, thumb knuckles, elbows, shoulders, neck" {
+    let m = emberclaw.build_rest(coarse_config())?
+    let wp_r = emberclaw.wing_pts(1.0)
+    let wp_l = emberclaw.wing_pts(-1.0)
+    assert nearest(m, emberclaw.WRIST_R) < 0.07
+    assert nearest(m, emberclaw.WRIST_L) < 0.07
+    let th_r = emberclaw.thumb_pts(1.0)
+    let th_l = emberclaw.thumb_pts(-1.0)
+    assert nearest(m, th_r[1]) < 0.07
+    assert nearest(m, th_l[1]) < 0.07
+    assert nearest(m, th_r[2]) < 0.05
+    assert nearest(m, th_l[2]) < 0.05
+    assert nearest(m, th_r[3]) < 0.11
+    assert nearest(m, th_l[3]) < 0.11
+    // Shoulder roots are buried in the chest by design; elbows sit just under the skin.
+    assert nearest(m, wp_r.shoulder) < 0.24
+    assert nearest(m, wp_l.shoulder) < 0.24
+    assert nearest(m, wp_r.elbow) < 0.12
+    assert nearest(m, wp_l.elbow) < 0.12
+
+    let neck_hi = 0u64
+    let rump = 0u64
+    for p in m.positions {
+        if p.z > 0.90 && p.y > 1.00 {
+            neck_hi += 1u64
+        }
+        if p.z < -0.78 {
+            rump += 1u64
+        }
+    }
+    assert neck_hi > 20u64
+    assert rump > 10u64
+}

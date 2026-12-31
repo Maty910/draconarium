@@ -1,0 +1,229 @@
+namespace emberclaw.geometry_tests
+
+priv fn close(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.abs(a - b) <= tol
+}
+
+priv fn sphere_mesh(cx: f32, cy: f32, cz: f32, r: f32, cell: f32) -> emberclaw.Mesh fails { emberclaw.MeshError } {
+    let f = emberclaw.field_new()
+    emberclaw.field_push(mut f, emberclaw.Prim.Sphere { center: emberclaw.v3(cx, cy, cz), radius: r }, 0.0)
+    let cfg = emberclaw.GridConfig { cell, margin: 0.12, smooth_passes: 0u64 }
+    emberclaw.mesh_field(f, cfg)?
+}
+
+test "sphere marching tetrahedra: closed, connected, outward, shared vertices" {
+    let center = emberclaw.v3(0.1, -0.2, 0.3)
+    let m = sphere_mesh(0.1, -0.2, 0.3, 0.5, 0.1)?
+    assert m.positions.len() > 100u64
+    assert m.indices.len() % 3u64 == 0u64
+    assert m.normals.len() == m.positions.len()
+    assert emberclaw.mesh_watertight(m)
+    assert emberclaw.mesh_connected(m)
+    // Edge cache: a closed manifold has V ~ F/2 + 2, so vertices are shared, not duplicated.
+    assert m.positions.len() * 2u64 <= m.indices.len() / 3u64 + 8u64
+    let tris = m.indices.len() / 3u64
+    let vol = emberclaw.mesh_signed_volume(m)
+    let want = 4.0 / 3.0 * std.f32.PI * 0.5 * 0.5 * 0.5
+    assert vol > want * 0.88
+    assert vol < want * 1.10
+    for t in 0..tris {
+        let i0 = m.indices[3u64 * t].to_u64()
+        let i1 = m.indices[3u64 * t + 1u64].to_u64()
+        let i2 = m.indices[3u64 * t + 2u64].to_u64()
+        assert i0 < m.positions.len() && i1 < m.positions.len() && i2 < m.positions.len()
+        let area2 = emberclaw.V3.cross(m.positions[i1].sub(m.positions[i0]),
+                                        m.positions[i2].sub(m.positions[i0])).length()
+        assert area2 > 1.0e-12
+    }
+    for i in 0..m.positions.len() {
+        let radial = m.positions[i].sub(center)
+        let n = m.normals[i]
+        assert close(n.length(), 1.0, 1.0e-3)
+        assert radial.dot(n) > 0.0
+        let rr = radial.length()
+        assert rr > 0.44 && rr < 0.56
+    }
+}
+
+test "smooth union fuses two spheres into one shell; hard union keeps two components" {
+    let f = emberclaw.field_new()
+    emberclaw.field_push(mut f, emberclaw.Prim.Sphere { center: emberclaw.v3(-0.32, 0.0, 0.0), radius: 0.35 }, 0.0)
+    emberclaw.field_push(mut f, emberclaw.Prim.Sphere { center: emberclaw.v3(0.32, 0.0, 0.0), radius: 0.35 }, 0.25)
+    let cfg = emberclaw.GridConfig { cell: 0.1, margin: 0.15, smooth_passes: 0u64 }
+    let fused = emberclaw.mesh_field(f, cfg)?
+    assert emberclaw.mesh_watertight(fused)
+    assert emberclaw.mesh_connected(fused)
+    let vol = emberclaw.mesh_signed_volume(fused)
+    let sum_single = 2.0 * 4.0 / 3.0 * std.f32.PI * 0.35 * 0.35 * 0.35
+    assert vol < sum_single * 1.2
+    // The same spheres with k = 0 form a hard union: the smooth blend must add volume at the neck.
+    let h = emberclaw.field_new()
+    emberclaw.field_push(mut h, emberclaw.Prim.Sphere { center: emberclaw.v3(-0.32, 0.0, 0.0), radius: 0.35 }, 0.0)
+    emberclaw.field_push(mut h, emberclaw.Prim.Sphere { center: emberclaw.v3(0.32, 0.0, 0.0), radius: 0.35 }, 0.0)
+    let hard = emberclaw.mesh_field(h, cfg)?
+    assert emberclaw.mesh_watertight(hard)
+    assert emberclaw.mesh_connected(hard)
+    let vol_hard = emberclaw.mesh_signed_volume(hard)
+    assert vol > vol_hard * 1.01
+    assert vol_hard > 0.25
+
+    let g = emberclaw.field_new()
+    emberclaw.field_push(mut g, emberclaw.Prim.Sphere { center: emberclaw.v3(-0.6, 0.0, 0.0), radius: 0.22 }, 0.0)
+    emberclaw.field_push(mut g, emberclaw.Prim.Sphere { center: emberclaw.v3(0.6, 0.0, 0.0), radius: 0.22 }, 0.0)
+    let cfg2 = emberclaw.GridConfig { cell: 0.09, margin: 0.12, smooth_passes: 0u64 }
+    let split = emberclaw.mesh_field(g, cfg2)?
+    assert emberclaw.mesh_watertight(split)
+    assert !emberclaw.mesh_connected(split)
+}
+
+test "capsule and tapered tube primitives produce closed shells" {
+    let f = emberclaw.field_new()
+    emberclaw.field_push(mut f, emberclaw.Prim.Capsule { a: emberclaw.v3(-0.4, 0.0, 0.0), b: emberclaw.v3(0.4, 0.2, 0.1), radius: 0.16 }, 0.0)
+    emberclaw.field_push(mut f, emberclaw.Prim.Tube {
+        a: emberclaw.v3(0.0, 0.35, -0.3), b: emberclaw.v3(0.0, 0.5, 0.3),
+        ax: 0.22, ay: 0.28, bx: 0.12, by: 0.16
+    }, 0.08)
+    let cfg = emberclaw.GridConfig { cell: 0.09, margin: 0.14, smooth_passes: 0u64 }
+    let m = emberclaw.mesh_field(f, cfg)?
+    assert emberclaw.mesh_watertight(m)
+    assert emberclaw.mesh_connected(m)
+    assert emberclaw.mesh_signed_volume(m) > 0.15
+}
+
+test "oval sweep respects the fold-oriented section axes and remains watertight" {
+    let pts: Vec<emberclaw.V3> = Vec.new<emberclaw.V3>()
+    let widths: Vec<f32> = Vec.new<f32>()
+    let depths: Vec<f32> = Vec.new<f32>()
+    for i in 0..9u64 {
+        pts.push(emberclaw.v3(0.0, 0.0, i.to_f32() * 0.08))
+        widths.push(0.18 - i.to_f32() * 0.008)
+        depths.push(0.10 - i.to_f32() * 0.003)
+    }
+    let f = emberclaw.field_new()
+    let center = emberclaw.v3(0.0, 0.0, 0.32)
+    let prim: emberclaw.Prim = .SweepOval { pts, widths, depths, fold: emberclaw.v3(1.0, 0.0, 0.0) }
+    assert emberclaw.prim_eval(prim, center) < 0.0
+    emberclaw.field_push(mut f, prim, 0.0)
+    assert emberclaw.field_eval(f, center) < 0.0
+    assert emberclaw.field_eval(f, center.add(emberclaw.v3(0.14, 0.0, 0.0))) < 0.0
+    assert emberclaw.field_eval(f, center.add(emberclaw.v3(0.0, 0.12, 0.0))) > 0.0
+    let m = emberclaw.mesh_field(f, emberclaw.GridConfig { cell: 0.06, margin: 0.12, smooth_passes: 0u64 })?
+    assert emberclaw.mesh_watertight(m)
+    assert emberclaw.mesh_connected(m)
+}
+
+test "open boundary and bad configuration are rejected" {
+    let f = emberclaw.field_new()
+    emberclaw.field_push(mut f, emberclaw.Prim.Sphere { center: emberclaw.v3(0.0, 0.0, 0.0), radius: 0.5 }, 0.0)
+    let open_cfg = emberclaw.GridConfig { cell: 0.25, margin: 0.0, smooth_passes: 0u64 }
+    let open_rejected: bool = try {
+        let _ = emberclaw.mesh_field(f, open_cfg)?
+        false
+    } catch {
+        e => e == emberclaw.MeshError.OpenBoundary
+    }
+    assert open_rejected
+
+    let bad_cfg = emberclaw.GridConfig { cell: 0.0, margin: 0.1 }
+    let bad_rejected: bool = try {
+        let _ = emberclaw.mesh_field(f, bad_cfg)?
+        false
+    } catch {
+        e => e == emberclaw.MeshError.BadInput
+    }
+    assert bad_rejected
+
+    let huge_cfg = emberclaw.GridConfig { cell: 0.05, margin: 0.1, max_samples: 100u32 }
+    let huge_rejected: bool = try {
+        let _ = emberclaw.mesh_field(f, huge_cfg)?
+        false
+    } catch {
+        e => e == emberclaw.MeshError.TooLarge
+    }
+    assert huge_rejected
+
+    let empty = emberclaw.field_new()
+    let empty_rejected: bool = try {
+        let _ = emberclaw.mesh_field(empty, bad_cfg)?
+        false
+    } catch {
+        e => e == emberclaw.MeshError.EmptyField
+    }
+    assert empty_rejected
+}
+
+test "centripetal natural cubic curve hits its endpoints and follows the control chord" {
+    let ctrl = emberclaw.torso_ctrl()
+    let sp = emberclaw.Curve3D.centripetal(ctrl)
+    let p0 = sp.eval(0.0)
+    let p1 = sp.eval(1.0)
+    assert p0.sub(ctrl[0]).length() < 1.0e-4
+    assert p1.sub(ctrl[7]).length() < 1.0e-4
+    // The sampled start of the curve advances along the first control chord.
+    let dir = ctrl[1].sub(ctrl[0]).unit()
+    let step = sp.eval(0.01).sub(p0).unit()
+    assert step.dot(dir) > 0.95
+
+    let short = emberclaw.Curve3D.centripetal([emberclaw.v3(1.0, 2.0, 3.0)])
+    assert short.eval(0.4).sub(emberclaw.v3(1.0, 2.0, 3.0)).length() < 1.0e-6
+}
+
+test "OBJ export: one body object, triangular positive indices, v/vn/f counts" {
+    let m = sphere_mesh(0.0, 0.0, 0.0, 0.4, 0.12)?
+    emberclaw.recompute_normals(mut m)
+    let text = emberclaw.to_obj(m)
+    let lines = text.lines()
+    let vcount = m.positions.len()
+    let tcount = m.indices.len() / 3u64
+    assert lines[0] == "# emberclaw study body"
+    assert lines[2] == "o body"
+    assert lines.len() == 3u64 + 2u64 * vcount + tcount
+    let objects = 0u64
+    let vs = 0u64
+    let vns = 0u64
+    let fs = 0u64
+    for line in lines {
+        if line.starts_with("o ") {
+            objects += 1u64
+            assert line == "o body"
+        } else if line.starts_with("v ") {
+            vs += 1u64
+        } else if line.starts_with("vn ") {
+            vns += 1u64
+        } else if line.starts_with("f ") {
+            let parts = line.split(" ")
+            assert parts.len() == 4u64
+            let tri = fs
+            let want: [u64; 3] = [
+                m.indices[3u64 * tri].to_u64() + 1u64,
+                m.indices[3u64 * tri + 1u64].to_u64() + 1u64,
+                m.indices[3u64 * tri + 2u64].to_u64() + 1u64,
+            ]
+            for k in 0..3u64 {
+                let halves = parts[k + 1u64].split("//")
+                assert halves.len() == 2u64
+                let a: u64 = std.num.parse_u64(halves[0])?
+                let b: u64 = std.num.parse_u64(halves[1])?
+                assert a > 0u64 && a <= vcount
+                assert a == b
+                assert a == want[k]
+            }
+            fs += 1u64
+        }
+    }
+    assert objects == 1u64
+    assert vs == vcount
+    assert vns == vcount
+    assert fs == tcount
+    assert !text.contains("\n-")
+}
+
+test "write_obj writes through the filesystem layer" {
+    provide { std.sys.MemFs } {
+        let m = sphere_mesh(0.0, 0.0, 0.0, 0.3, 0.14)?
+        emberclaw.recompute_normals(mut m)
+        emberclaw.write_obj("body.obj", m)?
+        let text = std.sys.Fs.read_text("body.obj")?
+        assert text == emberclaw.to_obj(m)
+    }
+}

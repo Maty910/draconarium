@@ -1,0 +1,244 @@
+namespace draconarium.draco_tests
+
+priv fn expect(
+    lineage: u64,
+    pose: draconarium.draco.Pose,
+    head: draconarium.draco.Head,
+    wings: draconarium.draco.Wings,
+    tail: draconarium.draco.Tail,
+    dorsum: draconarium.draco.Dorsum,
+    integument: draconarium.draco.Integument,
+    skin: draconarium.draco.Skin,
+    tincture: draconarium.draco.Tincture,
+) -> draconarium.draco.Traits {
+    draconarium.draco.Traits { lineage, pose, head, wings, tail, dorsum, integument, skin, tincture }
+}
+
+test "T1: abc traits match the golden vector" {
+    let got: draconarium.draco.Traits = draconarium.draco.traits("abc")
+    let want: draconarium.draco.Traits = expect(
+        1,
+        .Dormant,
+        .Crested,
+        .Feathered,
+        .Club,
+        .Sail,
+        .Serpentine,
+        .Frost,
+        .Copper,
+    )
+    assert got == want
+}
+
+test "T2: all eight published golden vectors match exactly" {
+    let vectors: [draconarium.draco.Traits; 8] = [
+        expect(1, .Passant, .Crested, .Fin, .Coil, .Smooth, .Pebbled, .Ember, .Cobalt),
+        expect(1, .Dormant, .Crested, .Feathered, .Club, .Sail, .Serpentine, .Frost, .Copper),
+        expect(1, .Rampant, .Antlered, .Bat, .Fan, .Smooth, .Scutes, .Enamel, .Viridian),
+        expect(1, .Passant, .Frilled, .Ribbon, .Whip, .Ridge, .Pebbled, .Ember, .Silver),
+        expect(1, .Passant, .Horned, .Feathered, .Fan, .Sail, .Pebbled, .Metal, .Silver),
+        expect(1, .Sejant, .Crested, .Bat, .Coil, .Ridge, .Tessellated, .Ember, .Amethyst),
+        expect(1, .Passant, .Antlered, .Fin, .Whip, .Ridge, .Tessellated, .Enamel, .Amethyst),
+        expect(1, .Rampant, .Frilled, .Ribbon, .Spade, .Sail, .Pebbled, .Storm, .Gold),
+    ]
+    let names: [str; 8] = [
+        "",
+        "abc",
+        "hello",
+        "message digest",
+        "The quick brown fox jumps over the lazy dog",
+        "abcdefghijklmnopqrstuvwxyz",
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
+        "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+    ]
+    for i in 0..8u64 {
+        assert draconarium.draco.traits(names[i]) == vectors[i]
+    }
+}
+
+test "T3: padding boundaries and hostile names return idempotently" {
+    // 56-byte and 62-byte published vectors cross the two-block padding boundary.
+    assert draconarium.draco.traits("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+        == expect(1, .Rampant, .Frilled, .Ribbon, .Spade, .Sail, .Pebbled, .Storm, .Gold)
+    assert draconarium.draco.traits("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")
+        == expect(1, .Passant, .Antlered, .Fin, .Whip, .Ridge, .Tessellated, .Enamel, .Amethyst)
+
+    assert draconarium.draco.traits("")
+        == expect(1, .Passant, .Crested, .Fin, .Coil, .Smooth, .Pebbled, .Ember, .Cobalt)
+
+    // Exact UTF-8 bytes are hashed without normalization or NUL truncation:
+    // "é" = c3 a9, "e\u{301}" = 65 cc 81, "a\0b" = 61 00 62.
+    assert draconarium.draco.traits("é")
+        == expect(1, .Volant, .Antlered, .Fin, .Club, .Quills, .Pebbled, .Ember, .Silver)
+    assert draconarium.draco.traits("e\u{301}")
+        == expect(1, .Dormant, .Horned, .Bat, .Whip, .Ridge, .Scutes, .Scaled, .Copper)
+    assert draconarium.draco.traits("a\0b")
+        == expect(1, .Volant, .Horned, .Bat, .Spade, .Sail, .Scutes, .Frost, .Viridian)
+    assert draconarium.draco.traits("draconarium")
+        == expect(1, .Sejant, .Horned, .Ribbon, .Coil, .Ridge, .Pebbled, .Enamel, .Cobalt)
+
+    let accents: draconarium.draco.Traits = draconarium.draco.traits("é")
+    assert accents == draconarium.draco.traits("é")
+    let combining: draconarium.draco.Traits = draconarium.draco.traits("e\u{301}")
+    assert combining == draconarium.draco.traits("e\u{301}")
+    let nul: draconarium.draco.Traits = draconarium.draco.traits("a\0b")
+    assert nul == draconarium.draco.traits("a\0b")
+    let long: str = "dragon-".repeat(200)
+    let long_traits: draconarium.draco.Traits = draconarium.draco.traits(long)
+    assert long_traits == draconarium.draco.traits(long)
+}
+
+test "T4: repeated and interleaved calls carry no state" {
+    let a: draconarium.draco.Traits = draconarium.draco.traits("alpha")
+    let b: draconarium.draco.Traits = draconarium.draco.traits("beta")
+    let c: draconarium.draco.Traits = draconarium.draco.traits("gamma")
+    assert draconarium.draco.traits("alpha") == a
+    assert draconarium.draco.traits("beta") == b
+    assert draconarium.draco.traits("alpha") == a
+    assert draconarium.draco.traits("gamma") == c
+    assert draconarium.draco.traits("alpha") == a
+    assert draconarium.draco.traits("") == draconarium.draco.traits("")
+}
+
+test "T5: constants and lineage are fixed" {
+    assert draconarium.draco.LINEAGE == 1
+    assert draconarium.draco.AXIS_COUNT == 8
+    assert draconarium.draco.COMBINATIONS == 307_200
+    assert draconarium.draco.traits("").lineage == draconarium.draco.LINEAGE
+}
+
+priv fn pose_bit(p: draconarium.draco.Pose) -> u64 {
+    match p {
+        .Rampant => 0,
+        .Volant => 1,
+        .Sejant => 2,
+        .Dormant => 3,
+        .Passant => 4,
+    }
+}
+
+priv fn head_bit(h: draconarium.draco.Head) -> u64 {
+    match h {
+        .Horned => 5,
+        .Antlered => 6,
+        .Crested => 7,
+        .Frilled => 8,
+    }
+}
+
+priv fn wings_bit(w: draconarium.draco.Wings) -> u64 {
+    match w {
+        .Bat => 9,
+        .Feathered => 10,
+        .Fin => 11,
+        .Ribbon => 12,
+    }
+}
+
+priv fn tail_bit(t: draconarium.draco.Tail) -> u64 {
+    match t {
+        .Spade => 13,
+        .Club => 14,
+        .Coil => 15,
+        .Fan => 16,
+        .Whip => 17,
+    }
+}
+
+priv fn dorsum_bit(d: draconarium.draco.Dorsum) -> u64 {
+    match d {
+        .Smooth => 18,
+        .Ridge => 19,
+        .Sail => 20,
+        .Quills => 21,
+    }
+}
+
+priv fn integument_bit(i: draconarium.draco.Integument) -> u64 {
+    match i {
+        .Scutes => 22,
+        .Pebbled => 23,
+        .Serpentine => 24,
+        .Tessellated => 25,
+    }
+}
+
+priv fn skin_bit(s: draconarium.draco.Skin) -> u64 {
+    match s {
+        .Scaled => 26,
+        .Metal => 27,
+        .Enamel => 28,
+        .Ember => 29,
+        .Frost => 30,
+        .Storm => 31,
+    }
+}
+
+priv fn tincture_bit(t: draconarium.draco.Tincture) -> u64 {
+    match t {
+        .Gold => 32,
+        .Silver => 33,
+        .Crimson => 34,
+        .Cobalt => 35,
+        .Viridian => 36,
+        .Obsidian => 37,
+        .Amethyst => 38,
+        .Copper => 39,
+    }
+}
+
+test "T6: probing names reaches all 40 enum values" {
+    let seen: u64 = 0
+    let n: u64 = 0
+    while n < 10_000u64 {
+        let t: draconarium.draco.Traits = draconarium.draco.traits("probe-${n}")
+        seen |= 1u64 << pose_bit(t.pose)
+        seen |= 1u64 << head_bit(t.head)
+        seen |= 1u64 << wings_bit(t.wings)
+        seen |= 1u64 << tail_bit(t.tail)
+        seen |= 1u64 << dorsum_bit(t.dorsum)
+        seen |= 1u64 << integument_bit(t.integument)
+        seen |= 1u64 << skin_bit(t.skin)
+        seen |= 1u64 << tincture_bit(t.tincture)
+        n += 1u64
+    }
+    let all: u64 = (1u64 << 40u64) - 1u64
+    assert seen == all
+}
+
+test "T8: skin reads are independent of integument" {
+    let skin_count: u64 = 0
+    let integument_count: u64 = 0
+    let pair_count: u64 = 0
+    let skin_bits: u64 = 0
+    let integument_bits: u64 = 0
+    let pair_bits: u64 = 0
+    let n: u64 = 0
+    while n < 10_000u64 {
+        let t: draconarium.draco.Traits = draconarium.draco.traits("probe-${n}")
+        let skin_idx: u64 = skin_bit(t.skin) - 26u64
+        let integument_idx: u64 = integument_bit(t.integument) - 22u64
+        let skin_mask: u64 = 1u64 << skin_idx
+        if (skin_bits & skin_mask) == 0u64 {
+            skin_bits |= skin_mask
+            skin_count += 1u64
+        }
+        let integument_mask: u64 = 1u64 << integument_idx
+        if (integument_bits & integument_mask) == 0u64 {
+            integument_bits |= integument_mask
+            integument_count += 1u64
+        }
+        let pair_mask: u64 = 1u64 << (skin_idx * 4u64 + integument_idx)
+        if (pair_bits & pair_mask) == 0u64 {
+            pair_bits |= pair_mask
+            pair_count += 1u64
+        }
+        n += 1u64
+    }
+    dbg(skin_count)
+    dbg(integument_count)
+    dbg(pair_count)
+    assert skin_count == 6u64
+    assert integument_count == 4u64
+    assert pair_count > 6u64
+}

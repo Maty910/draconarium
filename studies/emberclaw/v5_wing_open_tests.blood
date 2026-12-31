@@ -1,0 +1,47 @@
+namespace emberclaw.v5_wing_open_tests
+
+priv fn near(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn near_v3(a: emberclaw.V3, b: emberclaw.V3, eps: f32) -> bool {
+    a.sub(b).length() <= eps
+}
+
+test "v5 elbows open symmetrically while shoulders and planted carpi remain fixed" {
+    let r = emberclaw.v5_wing_pts(1.0)
+    let l = emberclaw.v5_wing_pts(-1.0)
+    let old_r = emberclaw.v3(0.465, 0.704, 0.035)
+    let old_l = emberclaw.v3(-0.455, 0.704, 0.075)
+    assert near_v3(r.shoulder, emberclaw.v3(0.205, 0.748, 0.315), 1.0e-6)
+    assert near_v3(l.shoulder, emberclaw.v3(-0.205, 0.748, 0.345), 1.0e-6)
+    assert near_v3(r.elbow, emberclaw.v3(0.521, 0.704, -0.005), 1.0e-6)
+    assert near_v3(l.elbow, emberclaw.v3(-0.510, 0.704, 0.045), 1.0e-6)
+    assert near_v3(r.wrist, emberclaw.v3(0.472, 0.066, 0.478), 1.0e-6)
+    assert near_v3(l.wrist, emberclaw.v3(-0.430, 0.066, 0.550), 1.0e-6)
+    assert near((r.elbow.x - old_r.x) / old_r.x, 0.12, 0.002)
+    assert near((l.elbow.x - old_l.x) / old_l.x, 0.12, 0.002)
+}
+
+test "elbow sweep goes outward and back, then forearm returns to the planted wrist" {
+    let r = emberclaw.v5_wing_pts(1.0)
+    let l = emberclaw.v5_wing_pts(-1.0)
+    assert r.elbow.x > r.shoulder.x && l.elbow.x < l.shoulder.x
+    assert r.elbow.z < r.shoulder.z && l.elbow.z < l.shoulder.z
+    assert std.f32.abs(r.wrist.x) < std.f32.abs(r.elbow.x)
+    assert std.f32.abs(l.wrist.x) < std.f32.abs(l.elbow.x)
+    assert r.shoulder.sub(r.elbow).length() < 0.46
+    assert l.shoulder.sub(l.elbow).length() < 0.44
+    assert r.elbow.sub(r.wrist).length() < 0.83
+    assert l.elbow.sub(l.wrist).length() < 0.85
+}
+
+test "V5 part and motion consumers receive the newly opened shared anchors" {
+    let a = emberclaw.v5.default_anchors()
+    let r = emberclaw.v5_wing_pts(1.0)
+    let l = emberclaw.v5_wing_pts(-1.0)
+    assert near_v3(a.elbow_r, r.elbow, 1.0e-6)
+    assert near_v3(a.elbow_l, l.elbow, 1.0e-6)
+    assert near_v3(a.wrist_r, r.wrist, 1.0e-6)
+    assert near_v3(a.wrist_l, l.wrist, 1.0e-6)
+}

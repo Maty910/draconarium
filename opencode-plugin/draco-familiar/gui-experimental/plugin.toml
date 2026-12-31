@@ -1,0 +1,6 @@
+id = "draco-familiar-gui"
+name = "Dragón familiar (prueba GUI)"
+version = "0.0.0"
+contract = "1.23"
+description = "Prueba técnica aislada del familiar en la sidebar de OpenCode Desktop: actividad real por proyecto, póster local y movimiento reducido"
+entry = "init.js"

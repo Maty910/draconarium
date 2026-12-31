@@ -1,0 +1,787 @@
+/// Emberclaw copper satin study — Blood 0.0.26 + Baku (Blender 5.3).
+///
+/// Independent executable scene with the SAME import, studio sweep, lights,
+/// hero camera, color management and render settings as `emberclaw.blood`;
+/// only the creature materials change (the dark studio slate stays intact).
+///
+/// Look (v2 + v3 eyes): warm satin bronze-copper skin with a subtle deeper
+/// dorsal gradient (object-space height), a tight soft cream-ivory belly
+/// strictly on the low ventral torso hugging torso_plates plus the immediate
+/// ventral throat (lateral thorax, scapula, shoulder, arm root and lateral neck
+/// stay one continuous copper with the arm), amber translucent wing membrane
+/// clearly lighter and yellower than the arm, warm ivory horns/claws, jade iris
+/// with a lively gloss and deep glossy black pupils that each carry a soft
+/// catchlight in the upper-front quadrant (v3, via `add_eye_lights`).
+///
+/// The upper teeth (`teeth_head`) pierce the closed upper lip in emberclaw.obj
+/// and showed as two white specks under the nostrils; they are dressed with the
+/// copper skin of the lip so the closed-mouth surface reads continuous.
+/// Materials are plain Principled PBR plus small MatGraph touches (tonal noise,
+/// roughness drift, dorsal gradient, belly mask, translucent mix); no geometric
+/// scales, no flat plastic sheen and no image assets.
+///
+/// Run the delivered unified preview (hero + body.obj) from the repo root:
+///   ba run studies/baku/copper.blood --root . \
+///     --arg hero=/tmp/opencode/draco-parts/emberclaw.obj \
+///     --arg body=/tmp/opencode/draco-parts/body.obj \
+///     --arg out=renders/hito-3/baku/copper-v3.png
+/// Arguments (all optional, same as emberclaw.blood): hero, body, out, width,
+/// height, spp, device, save, fit (true|false, default false), height_m.
+///
+/// Reuse in another study (e.g. guard.blood):
+///   let palette = draconarium.studies.baku.copper.apply(s, objects)?
+///   draconarium.studies.baku.copper.add_eye_lights(s)?  // pupil catchlights
+/// or, for finer control:
+///   let palette = draconarium.studies.baku.copper.make_materials(s)?
+///   for o in objects { draconarium.studies.baku.copper.dress_object(o, palette)? }
+/// `Palette` exposes every material (`skin`, `body`, `scute`, `plate`,
+/// `membrane`, `wing_bone`, `ivory`, `iris`, `pupil`, `studio`) and `pick_material(name,
+/// palette)` maps any object/slot tag. Copper is applied per object, so a
+/// guard.blood scene can import/dress its own geometry and keep the same
+/// studio sweep/lights/camera. `add_eye_lights(s)` adds two small area lamps
+/// light-linked to `pupil_r`/`pupil_l` only (call once per scene; no-op if
+/// those objects are absent): body lighting, exposure and shadows do not change.
+namespace draconarium.studies.baku.copper
+
+priv const DEFAULT_HERO: str = "/tmp/opencode/draco-parts/emberclaw.obj"
+priv const DEFAULT_BODY: str = "/tmp/opencode/draco-parts/original.obj"
+priv const DEFAULT_OUT: str = "/tmp/opencode/draco-baku/renders/copper.png"
+
+/// Creature + studio materials for the copper satin look. All handle fields
+/// are plain `baku.Mat` values so a scene can keep or swap them individually.
+@derive(Copy)
+pub struct Palette {
+    /// Warm satin bronze-copper skin with dorsal gradient (head, jaw, legs,
+    /// tail, arms, leading webs).
+    pub skin: baku.Mat
+    /// Copper skin that fades into a soft cream-ivory belly/chest.
+    pub body: baku.Mat
+    /// Soft cream-ivory belly/chest scutes (torso_plates, neck_plates).
+    pub scute: baku.Mat
+    /// Lighter copper hip/thigh scutes.
+    pub plate: baku.Mat
+    /// Warm amber translucent wing membrane (lighter than the skin).
+    pub membrane: baku.Mat
+    /// Deeper satin bronze for wing bones, to separate the phalanges from webbing.
+    pub wing_bone: baku.Mat
+    /// Warm ivory horns, claws and lower teeth.
+    pub ivory: baku.Mat
+    /// Jade iris (kept from emberclaw.blood for legibility).
+    pub iris: baku.Mat
+    /// Deep glossy black pupil; soft enough coat for a rounded catchlight.
+    pub pupil: baku.Mat
+    /// Dark studio slate sweep (unchanged from emberclaw.blood).
+    pub studio: baku.Mat
+}
+
+priv fn has(s: str, lower: str, title: str) -> bool {
+    s.contains(lower) || s.contains(title)
+}
+
+pub fn is_pupil_name(s: str) -> bool {
+    has(s, "pupil", "Pupil")
+}
+
+pub fn is_iris_name(s: str) -> bool {
+    if has(s, "eyelid", "Eyelid") { return false }
+    has(s, "iris", "Iris") || has(s, "eye", "Eye")
+}
+
+pub fn is_ivory_name(s: str) -> bool {
+    has(s, "horn", "Horn")
+        || has(s, "nail", "Nail")
+        || has(s, "claw", "Claw")
+        || has(s, "talon", "Talon")
+        || has(s, "tooth", "Tooth")
+        || has(s, "teeth", "Teeth")
+        || has(s, "tusk", "Tusk")
+        || has(s, "spike", "Spike")
+        || has(s, "spine", "Spine")
+        || has(s, "hoof", "Hoof")
+}
+
+/// Upper teeth (teeth_head) only. Their tips pierce the closed upper lip of
+/// emberclaw.obj and showed as two white specks below the nostrils; pick_material
+/// dresses them with the lip copper instead of ivory so closed-mouth poses stay
+/// clean (lower teeth stay ivory).
+pub fn is_upper_teeth_name(s: str) -> bool {
+    has(s, "teeth_head", "Teeth_head") || has(s, "teeth head", "Teeth head")
+}
+
+/// Exact body/torso/trunk/neck part names only (never torso_plates, neck_plates
+/// or thigh_scutes). Accepts importer suffixes ("body.001") and slot tags
+/// ("body skin_scaled_copper_pebbled").
+pub fn is_belly_body_name(name: str) -> bool {
+    name == "body" || name == "Body" || name == "BODY"
+        || name == "torso" || name == "Torso" || name == "TORSO"
+        || name == "trunk" || name == "Trunk" || name == "TRUNK"
+        || name == "neck" || name == "Neck" || name == "NECK"
+        || name.starts_with("body ") || name.starts_with("body.")
+        || name.starts_with("torso ") || name.starts_with("torso.")
+        || name.starts_with("trunk ") || name.starts_with("trunk.")
+        || name.starts_with("neck ") || name.starts_with("neck.")
+}
+
+/// Material for a raw object name or "<object> <slot>" tag.
+pub fn pick_material(name: str, p: Palette) -> baku.Mat {
+    if is_pupil_name(name) { return p.pupil }
+    if is_iris_name(name) { return p.iris }
+    // Closed-mouth fix: upper teeth tips read as lip skin, never white specks.
+    if is_upper_teeth_name(name) { return p.skin }
+    if is_ivory_name(name) { return p.ivory }
+    if has(name, "wing_r_bones", "Wing_r_bones")
+        || has(name, "wing_l_bones", "Wing_l_bones")
+    { return p.wing_bone }
+    if has(name, "wing_leading_web_r", "Wing_leading_web_r")
+        || has(name, "wing_leading_web_l", "Wing_leading_web_l")
+    { return p.membrane }
+    if has(name, "membrane", "Membrane") { return p.membrane }
+    if has(name, "thigh", "Thigh") || has(name, "hip", "Hip") { return p.plate }
+    if has(name, "plate", "Plate") || has(name, "scute", "Scute") { return p.scute }
+    if is_belly_body_name(name) { return p.body }
+    p.skin
+}
+
+/// Soft satin colour graph: a large tonal noise mixes `mid`/`light` (no
+/// stripe/scale pattern), then a smooth height ramp blends toward `deep` on
+/// the dorsal side. `dorsal_strength` 0 disables the height blend (scutes,
+/// ivory); the copper skin uses 0.55 over object-space z 0.52..1.12.
+priv fn satin_color(
+    g: baku.MatGraph,
+    coords: baku.ShaderNode,
+    mid: [f32; 3],
+    light: [f32; 3],
+    deep: [f32; 3],
+    dorsal_strength: f32,
+    noise_scale: f32,
+) -> baku.ShaderNode needs { baku.Baku } fails { baku.BaError } {
+    let tint = g.noise(noise_scale, 2.0, 0.5)?
+        .text("dimensions", "3D")?
+        .input("vector", coords, "object")?
+    let base = g.mix_color("mix", 0.5)?
+        .vec("a", mid)?
+        .vec("b", light)?
+        .input("fac", tint, "fac")?
+    let sep = g.node("separate_xyz")?
+        .input("vector", coords, "object")?
+    let dorsal = g.map_range(0.52, 1.12, 0.0, 1.0, true)?
+        .text("range_type", "smoothstep")?
+        .input("value", sep, "z")?
+    let dstrength = g.math("multiply")?
+        .float("value1", dorsal_strength)?
+        .input("value2", dorsal, "result")?
+    g.mix_color("mix", 0.5)?
+        .input("a", base, "result")?
+        .vec("b", deep)?
+        .input("fac", dstrength, "value")?
+}
+
+/// Fine roughness drift so satin highlights breathe instead of reading as a
+/// uniform plastic coat.
+priv fn satin_rough(
+    g: baku.MatGraph,
+    coords: baku.ShaderNode,
+    r_min: f32,
+    r_max: f32,
+    noise_scale: f32,
+) -> baku.ShaderNode needs { baku.Baku } fails { baku.BaError } {
+    let rough_noise = g.noise(noise_scale * 3.3, 3.0, 0.55)?
+        .text("dimensions", "3D")?
+        .input("vector", coords, "object")?
+    g.map_range(0.25, 0.75, r_min, r_max, true)?
+        .text("range_type", "smoothstep")?
+        .input("value", rough_noise, "fac")?
+}
+
+/// Apply satin colour + roughness drift to an existing PBR material.
+priv fn finish_satin(
+    m: baku.Mat,
+    mid: [f32; 3],
+    light: [f32; 3],
+    deep: [f32; 3],
+    r_min: f32,
+    r_max: f32,
+    noise_scale: f32,
+    dorsal_strength: f32,
+) needs { baku.Baku } fails { baku.BaError } {
+    let g = m.graph()
+    let coords = g.tex_coord()?
+    let col = satin_color(g, coords, mid, light, deep, dorsal_strength, noise_scale)?
+    let rough = satin_rough(g, coords, r_min, r_max, noise_scale)?
+    let _ = g
+        .bsdf()
+        .input("base_color", col, "result")?
+        .input("roughness", rough, "result")?
+    let _ = g
+}
+
+/// Copper body material: the same satin bronze-copper as `skin` (including the
+/// dorsal gradient) plus a tight cream belly mask. The mask runs in authored
+/// object-space metres (Baku axes: x lateral, y with the head at -y, z up) and
+/// only covers the low ventral torso hugging torso_plates and the immediate
+/// ventral throat, so the whole lateral thorax, scapula, shoulder root, arm and
+/// lateral neck keep one continuous copper surface. It works for the unified
+/// `body` as well as the separate `torso`/`neck` groups of original.obj.
+priv fn make_belly_body(
+    s: baku.Scene,
+    name: str,
+    copper_mid: [f32; 3],
+    copper_light: [f32; 3],
+    copper_deep: [f32; 3],
+    cream_belly: [f32; 3],
+) -> baku.Mat needs { baku.Baku } fails { baku.BaError } {
+    let m = s.material(name, baku.Pbr {
+        base_color: baku.srgb(0.77, 0.42, 0.23),
+        roughness: 0.54,
+        metallic: 0.0,
+        ior: 1.45,
+        specular: 0.42,
+        coat: 0.09,
+        coat_roughness: 0.40,
+        sss: 0.08,
+    })?
+    let g = m.graph()
+    let coords = g.tex_coord()?
+    let skin_col = satin_color(g, coords, copper_mid, copper_light, copper_deep, 0.55, 2.2)?
+    let skin_rough = satin_rough(g, coords, 0.46, 0.60, 2.2)?
+
+    // Ventral cream mask in authored object space.
+    //   belly  (hugs torso_plates): full for z<=0.60, |x|<=0.19, y<=0.58;
+    //          smooth fade to 0 at z=0.76, |x|=0.29, y=0.85.
+    //   throat (immediate ventral throat): full for |x|<=0.11, y<=-0.48, z<=0.60;
+    //          smooth fade to 0 at |x|=0.23, y=-0.22, z=0.94.
+    // mask = max(belly, throat); everything outside stays pure copper.
+    let sep = g.node("separate_xyz")?
+        .input("vector", coords, "object")?
+    let ax = g.math("absolute")?
+        .input("value1", sep, "x")?
+
+    let bz = g.map_range(0.60, 0.76, 1.0, 0.0, true)?
+        .text("range_type", "smoothstep")?
+        .input("value", sep, "z")?
+    let bx = g.map_range(0.19, 0.29, 1.0, 0.0, true)?
+        .text("range_type", "smoothstep")?
+        .input("value", ax, "value")?
+    let by = g.map_range(0.58, 0.85, 1.0, 0.0, true)?
+        .text("range_type", "smoothstep")?
+        .input("value", sep, "y")?
+    let bxy = g.math("multiply")?
+        .input("value1", bx, "result")?
+        .input("value2", by, "result")?
+    let belly = g.math("multiply")?
+        .input("value1", bz, "result")?
+        .input("value2", bxy, "value")?
+
+    let tx = g.map_range(0.11, 0.23, 1.0, 0.0, true)?
+        .text("range_type", "smoothstep")?
+        .input("value", ax, "value")?
+    let ty = g.map_range(-0.48, -0.22, 1.0, 0.0, true)?
+        .text("range_type", "smoothstep")?
+        .input("value", sep, "y")?
+    let tz = g.map_range(0.60, 0.94, 1.0, 0.0, true)?
+        .text("range_type", "smoothstep")?
+        .input("value", sep, "z")?
+    let txy = g.math("multiply")?
+        .input("value1", tx, "result")?
+        .input("value2", ty, "result")?
+    let throat = g.math("multiply")?
+        .input("value1", txy, "value")?
+        .input("value2", tz, "result")?
+    let mask = g.math("maximum")?
+        .input("value1", belly, "value")?
+        .input("value2", throat, "value")?
+
+    let col = g.mix_color("mix", 0.5)?
+        .input("a", skin_col, "result")?
+        .vec("b", cream_belly)?
+        .input("fac", mask, "value")?
+    let rough = g.node("mix_float")?
+        .input("a", skin_rough, "result")?
+        .float("b", 0.66)?
+        .input("fac", mask, "value")?
+    let _ = g
+        .bsdf()
+        .input("base_color", col, "result")?
+        .input("roughness", rough, "result")?
+    let _ = g
+    m
+}
+
+/// Build the whole copper palette. `s` must be a fresh scene (unique material
+/// names). Returns handles only; callers decide which objects to dress.
+pub fn make_materials(s: baku.Scene) -> Palette needs { baku.Baku } fails { baku.BaError } {
+    // Warm bronze-copper family: lighter warm copper on flanks/limbs, deeper
+    // bronze blended smoothly over the dorsal top (object-space z 0.52..1.12).
+    let copper_mid: [f32; 3] = baku.srgb(0.77, 0.42, 0.23)
+    let copper_light: [f32; 3] = baku.srgb(0.84, 0.50, 0.28)
+    let copper_deep: [f32; 3] = baku.srgb(0.61, 0.30, 0.15)
+    let cream_belly: [f32; 3] = baku.srgb(0.95, 0.88, 0.74)
+
+    // Warm satin bronze-copper skin: matte enough to avoid plastic, with a low
+    // rough coat for the soft satin sheen and a touch of SSS for soft edges.
+    let skin = s.material("Copper Satin Skin", baku.Pbr {
+        base_color: baku.srgb(0.77, 0.42, 0.23),
+        roughness: 0.52,
+        metallic: 0.0,
+        ior: 1.45,
+        specular: 0.42,
+        coat: 0.09,
+        coat_roughness: 0.40,
+        sss: 0.08,
+    })?
+    finish_satin(skin, copper_mid, copper_light, copper_deep, 0.46, 0.60, 2.2, 0.55)?
+
+    let body = make_belly_body(s, "Copper Satin Body with Cream Belly", copper_mid, copper_light, copper_deep, cream_belly)?
+
+    // Soft cream-ivory belly/chest scutes: flat cream variation, no dorsal shift.
+    let scute = s.material("Cream Ivory Belly Scutes", baku.Pbr {
+        base_color: baku.srgb(0.90, 0.83, 0.68),
+        roughness: 0.60,
+        metallic: 0.0,
+        ior: 1.45,
+        specular: 0.40,
+        coat: 0.07,
+        coat_roughness: 0.45,
+    })?
+    finish_satin(scute, baku.srgb(0.90, 0.83, 0.68), baku.srgb(0.94, 0.87, 0.72), baku.srgb(0.86, 0.78, 0.62), 0.54, 0.68, 3.0, 0.0)?
+
+    // Hip/thigh scutes: lighter bronze-copper, same satin family as the skin.
+    let plate = s.material("Rose Copper Satin Scutes", baku.Pbr {
+        base_color: baku.srgb(0.82, 0.49, 0.30),
+        roughness: 0.50,
+        metallic: 0.0,
+        ior: 1.45,
+        specular: 0.42,
+        coat: 0.10,
+        coat_roughness: 0.38,
+    })?
+    finish_satin(plate, baku.srgb(0.82, 0.49, 0.30), baku.srgb(0.87, 0.55, 0.35), baku.srgb(0.70, 0.37, 0.21), 0.44, 0.58, 4.0, 0.25)?
+
+    // Wing bones: subtly deeper, satin bronze to give the phalanges definition
+    // against the lighter amber membrane without changing other limbs.
+    let wing_bone = s.material("Deep Satin Bronze Wing Bones", baku.Pbr {
+        base_color: baku.srgb(0.65, 0.33, 0.18),
+        roughness: 0.50,
+        metallic: 0.0,
+        ior: 1.45,
+        specular: 0.42,
+        coat: 0.08,
+        coat_roughness: 0.40,
+    })?
+    finish_satin(wing_bone, baku.srgb(0.65, 0.33, 0.18), baku.srgb(0.72, 0.39, 0.22), baku.srgb(0.53, 0.25, 0.13), 0.45, 0.58, 2.8, 0.30)?
+
+    // Warm ivory horns and claws (and the internal lower teeth).
+    let ivory = s.material("Warm Ivory Horn and Claw", baku.Pbr {
+        base_color: baku.srgb(0.92, 0.88, 0.78),
+        roughness: 0.38,
+        metallic: 0.0,
+        ior: 1.48,
+        specular: 0.50,
+        coat: 0.26,
+        coat_roughness: 0.22,
+    })?
+    finish_satin(ivory, baku.srgb(0.92, 0.88, 0.78), baku.srgb(0.94, 0.90, 0.81), baku.srgb(0.86, 0.80, 0.67), 0.34, 0.44, 4.5, 0.0)?
+
+    // Amber translucent wing membrane: golden-amber surface clearly lighter and
+    // yellower than the bronze-copper arm, mixed with a warm amber Translucent
+    // BSDF so the cool rim light and warm kicker glow through the thin webbing.
+    let membrane = s.material("Warm Translucent Membrane", baku.Pbr {
+        base_color: baku.srgb(0.92, 0.66, 0.36),
+        roughness: 0.38,
+        metallic: 0.0,
+        ior: 1.38,
+        specular: 0.38,
+        coat: 0.10,
+        coat_roughness: 0.24,
+    })?
+    let mg = membrane.graph()
+    let mcoords = mg.tex_coord()?
+    let mnoise = mg.noise(3.2, 2.0, 0.5)?
+        .text("dimensions", "3D")?
+        .input("vector", mcoords, "object")?
+    let mcol = mg.mix_color("mix", 0.5)?
+        .vec("a", baku.srgb(0.92, 0.66, 0.36))?
+        .vec("b", baku.srgb(0.97, 0.75, 0.45))?
+        .input("fac", mnoise, "fac")?
+    let mbsdf = mg
+        .bsdf()
+        .input("base_color", mcol, "result")?
+    let glow = mg.node("translucent_bsdf")?
+        .vec("color", baku.srgb(1.0, 0.64, 0.28))?
+    let mmix = mg.mix_shader(0.66)?
+        .input("closure1", mbsdf, "BSDF")?
+        .input("closure2", glow, "BSDF")?
+    let _ = mg.surface(mmix, "closure")?
+
+    // Jade iris: same jade hue/emission family as emberclaw.blood, slightly
+    // glossier coat for a livelier shine. Glossy black pupil: base/deep black
+    // kept identical to emberclaw.blood, with a slightly softer coat and gloss
+    // (roughness 0.065 / coat_roughness 0.055 instead of 0.035 / 0.015) so the
+    // catchlight lamps render as a soft rounded oval rather than a hard square;
+    // combined with add_eye_lights the pupils stay deep black where unlit.
+    let jade: [f32; 3] = baku.srgb(115.0 / 255.0, 202.0 / 255.0, 159.0 / 255.0)
+    let iris = s.material("Jade Iris", baku.Pbr {
+        base_color: jade,
+        roughness: 0.30,
+        metallic: 0.0,
+        ior: 1.42,
+        specular: 0.5,
+        coat: 0.34,
+        coat_roughness: 0.14,
+        emission: [jade[0] * 0.19, jade[1] * 0.19, jade[2] * 0.19],
+        emission_strength: 1.0,
+    })?
+    let pupil = s.material("Glossy Black Pupil", baku.Pbr {
+        base_color: [0.006, 0.005, 0.005],
+        roughness: 0.065,
+        metallic: 0.0,
+        ior: 1.58,
+        specular: 0.5,
+        coat: 1.0,
+        coat_roughness: 0.055,
+    })?
+    // Studio sweep: identical dark slate to emberclaw.blood.
+    let studio = s.material("Studio Slate", baku.Pbr {
+        base_color: baku.srgb(8.0 / 255.0, 11.0 / 255.0, 16.0 / 255.0),
+        roughness: 0.92,
+        metallic: 0.0,
+        ior: 1.46,
+        specular: 0.5,
+    })?
+    Palette { skin, body, scute, plate, membrane, wing_bone, ivory, iris, pupil, studio }
+}
+
+/// Dress one imported object: body parts get the cream-belly body material;
+/// otherwise every material slot resolves its tag ("<object> <slot>") through
+/// pick_material. Objects without slots get one material from their name.
+pub fn dress_object(o: baku.Obj, p: Palette) needs { baku.Baku } fails { baku.BaError } {
+    let nm = o.name()?
+    let slots = o.material_slots()?
+    if slots.len() == 0 {
+        let _ = o.mat(pick_material(nm, p))?
+        return
+    }
+    if is_belly_body_name(nm) {
+        for i in 0..slots.len() {
+            let _ = o.set_material_slot(i.to_u32(), p.body)?
+        }
+        return
+    }
+    for i in 0..slots.len() {
+        let slot = slots.get_cloned(i) ?? .None
+        let tag = nm.clone()
+        match slot {
+            .Some(m) => {
+                let sn = m.name()?
+                tag = "${nm} ${sn}"
+            }
+            .None => ()
+        }
+        let _ = o.set_material_slot(i.to_u32(), pick_material(tag, p))?
+    }
+}
+
+/// Dress a list of creature objects with the copper palette.
+pub fn dress_objects(objs: Vec<baku.Obj>, p: Palette) needs { baku.Baku } fails { baku.BaError } {
+    for o in objs { dress_object(o, p)? }
+}
+
+/// One-call integration for other studies (e.g. guard.blood): builds the
+/// copper palette on `s` and dresses every object in `objs`. Returns the
+/// palette so callers can still reuse `studio`, `iris`, `pupil`, etc.
+pub fn apply(s: baku.Scene, objs: Vec<baku.Obj>) -> Palette needs { baku.Baku } fails { baku.BaError } {
+    let palette = make_materials(s)?
+    dress_objects(objs, palette)?
+    palette
+}
+
+priv fn creature_bounds(objs: Vec<baku.Obj>) -> baku.Bounds needs { baku.Baku } fails { baku.BaError } {
+    if objs.len() == 0 {
+        fail baku.BaError { status: baku.BA_INVALID_ARGUMENT }
+    }
+    let first = true
+    let mn: [f32; 3] = [0.0, 0.0, 0.0]
+    let mx: [f32; 3] = [0.0, 0.0, 0.0]
+    for o in objs {
+        let b = o.bounds()?
+        if first {
+            mn = b.min
+            mx = b.max
+            first = false
+        } else {
+            for k in 0..3 {
+                if b.min[k] < mn[k] { mn[k] = b.min[k] }
+                if b.max[k] > mx[k] { mx[k] = b.max[k] }
+            }
+        }
+    }
+    baku.Bounds { min: mn, max: mx }
+}
+
+/// Import the hero OBJ and optionally substitute the body OBJ. When the body
+/// import succeeds, any hero object whose name is body-like is removed; all
+/// objects added by the body import are kept. Same contract as emberclaw.blood.
+priv fn import_creature(s: baku.Scene, hero_path: str, body_path: str) -> Vec<baku.Obj> needs { baku.Baku } fails { baku.BaError } {
+    let _hero = s.import_asset(hero_path)?
+    let before = s.scene_objects()?
+    if body_path.is_empty() { return before }
+    if before.len() == 1 {
+        let only = before[0].name()?
+        if is_belly_body_name(only) { return before }
+    }
+    let body_loaded = try {
+        let _body = s.import_asset(body_path)?
+        true
+    } catch {
+        baku.BaError { .. } => false
+    }
+    if !body_loaded { return before }
+    let after = s.scene_objects()?
+    let kept: Vec<baku.Obj> = []
+    let added: Vec<baku.Obj> = []
+    for o in after {
+        let was_old = false
+        for prev in before {
+            if prev.id == o.id { was_old = true }
+        }
+        if was_old {
+            let nm = o.name()?
+            if is_belly_body_name(nm) {
+                let _ = s.object_remove(o)?
+            } else {
+                kept.push(o)
+            }
+        } else {
+            added.push(o)
+        }
+    }
+    for o in added { kept.push(o) }
+    kept
+}
+
+/// Uniformly fit the creature to the hero studio volume: bottom at z=0,
+/// bounding center over the origin, total height = target_height metres.
+priv fn fit_creature(objs: Vec<baku.Obj>, target_height: f32) needs { baku.Baku } fails { baku.BaError } {
+    if objs.len() == 0 { return }
+    let b = creature_bounds(objs)?
+    let size = b.size()
+    if size[2] <= 0.000001 { return }
+    let f = target_height / size[2]
+    let c = b.center()
+    let tx = -c[0] * f
+    let ty = -c[1] * f
+    let tz = -b.min[2] * f
+    for o in objs {
+        let _ = o.scale_uniform(f)?
+        let _ = o.move_by(tx, ty, tz)?
+    }
+}
+
+/// Seamless dark studio sweep: floor from y=-8 to y=3.5, a 1.5 m quarter-round
+/// cove, then a vertical wall to z=200, extruded x=-500..500. Same as
+/// emberclaw.blood, built in Blood with s.mesh.
+priv fn build_sweep(s: baku.Scene, mat: baku.Mat) -> baku.Obj needs { baku.Baku } fails { baku.BaError } {
+    let ys: Vec<f32> = []
+    let zs: Vec<f32> = []
+    ys.push(-8.0)
+    zs.push(0.0)
+    ys.push(3.5)
+    zs.push(0.0)
+    for i in 1..=12 {
+        let a = i.to_f32() * (1.5707963 / 12.0)
+        ys.push(3.5 + 1.5 * std.f32.sin(a))
+        zs.push(1.5 - 1.5 * std.f32.cos(a))
+    }
+    ys.push(5.0)
+    zs.push(200.0)
+    let xyz: Vec<f32> = []
+    for j in 0..ys.len() {
+        xyz.push(-500.0)
+        xyz.push(ys[j])
+        xyz.push(zs[j])
+        xyz.push(500.0)
+        xyz.push(ys[j])
+        xyz.push(zs[j])
+    }
+    let idx: Vec<u32> = []
+    for j in 0..(ys.len() - 1) {
+        let a = (j * 2).to_u32()
+        let b = a + 1
+        let c = a + 3
+        let d = a + 2
+        idx.push(a)
+        idx.push(b)
+        idx.push(c)
+        idx.push(a)
+        idx.push(c)
+        idx.push(d)
+    }
+    let sweep = s.mesh("Studio Sweep", xyz.view_of(), idx.view_of())?
+    let _ = sweep.smooth(80.0)?.mat(mat)?
+    sweep
+}
+
+priv fn area_lamp(s: baku.Scene, energy: f32, side: f32, eye: [f32; 3], aim: [f32; 3], rgb: [f32; 3]) needs { baku.Baku } fails { baku.BaError } {
+    let lamp = s.light(
+        baku.area(energy, side)
+            .at(eye[0], eye[1], eye[2])
+            .look_at(aim[0], aim[1], aim[2])
+            .color(rgb[0], rgb[1], rgb[2])
+    )?
+    let _ = lamp.hide_from_camera()?
+}
+
+/// Calibrated frontal-superior catchlight for both glossy pupils (v3).
+///
+/// Diagnosis: the pupils are near-mirror spheres (originally roughness 0.035,
+/// coat roughness 0.015), so each eye reflects only a narrow cone around its
+/// mirror direction. The four studio lamps sit far away and high, so at the
+/// eye positions their reflections either graze the upper lid/brow edge (key)
+/// or fall into the dark studio gaps between lights; the large black globe
+/// therefore read almost matte. Dropping roughness would not create light where
+/// none is reflected and could wash the deep black. A single extra lamp along
+/// the camera axis was tested too: at high elevation it is fully shadowed by
+/// the brow ridge, and the far eye (`pupil_l`) is additionally hidden behind
+/// the snout bridge from the camera-right side.
+///
+/// Fix: two small warm-white area lamps, one per pupil, placed frontal and low
+/// in front of the creature (right lamp at (1.85,-2.85,1.65) aimed at pupil_r,
+/// left lamp at (1.55,-2.95,1.60) aimed at pupil_l). Their mirror reflections
+/// land as a small soft rounded catchlight in the upper-front quadrant of each
+/// visible black pupil (toward the snout), below the brow ridge.
+///
+/// Isolation: each lamp is hidden from camera rays AND light-linked to its own
+/// pupil object only (`lamp.only([pupil])`). Verified against the previous
+/// render: every pixel outside the eyes is identical, so body diffuse/specular
+/// exposure, shadows, horns, wings, belly and studio are untouched. (In this
+/// Cycles build `ray_visibility(RAY_GLOSSY)` alone contributes nothing to
+/// direct light sampling, hence light linking is used instead.)
+/// Call once per scene; if `pupil_r` / `pupil_l` are absent the missing lamp is
+/// simply skipped, and if neither exists the helper adds nothing at all.
+///
+/// `guard.blood` can reuse it in one line:
+///   draconarium.studies.baku.copper.add_eye_lights(s)?
+pub fn add_eye_lights(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    let pr = s.find_object("pupil_r")?
+    let pl = s.find_object("pupil_l")?
+    let has_pr = match pr {
+        .Some(_) => true,
+        .None => false,
+    }
+    let has_pl = match pl {
+        .Some(_) => true,
+        .None => false,
+    }
+    if !has_pr && !has_pl { return }
+
+    // One soft area lamp per pupil, placed frontal and low so the reflection
+    // lands inside the upper-front quadrant of the visible black pupil, below
+    // the brow ridge. Linking each lamp to its own pupil keeps the far eye's
+    // catchlight independent of the snout bridge and leaves every other surface
+    // (and therefore the whole body exposure) untouched.
+    match pr {
+        .Some(a) => {
+            let lamp_r = s.light(
+                baku.area(26.0, 0.62)
+                    .at(1.85, -2.85, 1.65)
+                    .look_at(0.286, -0.852, 1.131)
+                    .color(1.0, 0.97, 0.92)
+            )?
+            let _ = lamp_r.hide_from_camera()?
+            let _ = lamp_r.only([a])?
+        }
+        .None => ()
+    }
+    match pl {
+        .Some(b) => {
+            let lamp_l = s.light(
+                baku.area(36.0, 0.68)
+                    .at(1.55, -2.95, 1.60)
+                    .look_at(0.0345, -1.1285, 1.186)
+                    .color(1.0, 0.97, 0.92)
+            )?
+            let _ = lamp_l.hide_from_camera()?
+            let _ = lamp_l.only([b])?
+        }
+        .None => ()
+    }
+}
+
+priv fn build_lights(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    // Bloodshot Y-up studio positions converted to Baku Z-up: (x, y, z) -> (x, -z, y).
+    // Warm key above camera-right (flux 228,193,157; 1.2 x 1.5).
+    area_lamp(s, 228.0, 1.35, [2.7, -2.4, 3.9], [0.05, -0.05, 0.76], [1.0, 193.0 / 228.0, 157.0 / 228.0])?
+    // Broad cool fill front-left (flux 103,132,167; 3.2 x 3.0).
+    area_lamp(s, 167.0, 3.1, [-1.2, -4.0, 1.7], [0.0, 0.0, 0.72], [103.0 / 167.0, 132.0 / 167.0, 1.0])?
+    // Cool rim strip behind camera-right (flux 340,415,570; 0.9 x 3.0).
+    area_lamp(s, 570.0, 1.64, [2.3, 3.3, 2.3], [0.0, 0.45, 0.86], [340.0 / 570.0, 415.0 / 570.0, 1.0])?
+    // Low warm kicker back-left (flux 90,64,40; 1.0 x 2.0).
+    area_lamp(s, 90.0, 1.41, [-2.9, 2.6, 1.5], [0.0, 0.4, 0.55], [1.0, 64.0 / 90.0, 40.0 / 90.0])?
+}
+
+/// Hero camera equivalent to bloodshot draconarium main.blood:
+/// eye (4.10, 0.87, 2.08), aim (0, 0.758, -0.325), focus point (0.18, 0.66, 0.25),
+/// sensor height 24 mm, focal 45 mm, f/6.3, converted Y-up -> Z-up.
+priv fn add_hero_camera(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    let eye: [f32; 3] = [4.10, -2.08, 0.87]
+    let aim: [f32; 3] = [0.0, 0.325, 0.758]
+    let focus_pt: [f32; 3] = [0.18, -0.25, 0.66]
+    let dx = aim[0] - eye[0]
+    let dy = aim[1] - eye[1]
+    let dz = aim[2] - eye[2]
+    let len = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+    let focus_m = ((focus_pt[0] - eye[0]) * dx + (focus_pt[1] - eye[1]) * dy + (focus_pt[2] - eye[2]) * dz) / len
+    let cam = baku.camera(45.0)
+        .at(eye[0], eye[1], eye[2])
+        .look_at(aim[0], aim[1], aim[2])
+        .dof(focus_m, 6.3)
+    s.shot(baku.Shot { frame: 0u32, name: "Copper Hero", camera: cam })?
+    // Vertical 24 mm gate + 45 mm lens = 29.86 deg vertical FOV (same as bloodshot 0.024 / 0.045).
+    s.camera_ex(baku.CameraEx { sensor_fit: 2u32, sensor_x_mm: 36.0, sensor_y_mm: 24.0 })?
+}
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    let hero_path = baku.arg_str("hero", DEFAULT_HERO)
+    let body_path = baku.arg_str("body", DEFAULT_BODY)
+    let out_path = baku.arg_str("out", DEFAULT_OUT)
+    let save_path = baku.arg_str("save", "")
+    let width = baku.arg_u32("width", 960u32)
+    let height = baku.arg_u32("height", 540u32)
+    let spp = baku.arg_u32("spp", 32u32)
+    let device = baku.arg_str("device", "CPU")
+    let fit = baku.arg_bool("fit", false)
+    let height_m = baku.arg_f32("height_m", 1.70)
+
+    let objects = import_creature(s, hero_path, body_path)?
+    if fit { fit_creature(objects, height_m)? }
+    let palette = apply(s, objects)?
+
+    let _sweep = build_sweep(s, palette.studio)?
+    build_lights(s)?
+    add_eye_lights(s)?
+    add_hero_camera(s)?
+    s.sky(0.008, 0.012, 0.020)?
+    s.color_config(baku.ColorConfig { view_transform: "AgX", look: "", exposure: 0.0, gamma: 1.0 })?
+    s.glare(baku.GlareConfig { enabled: 1u32, threshold: 1.45, mix: 0.0, size: 6u32, intensity: 0.045, tint: [1.0, 1.0, 1.0] })?
+    s.render_settings(baku.RenderSettings {
+        max_bounces: 6,
+        diffuse_bounces: 3,
+        glossy_bounces: 3,
+        transmission_bounces: 2,
+        clamp_indirect: 4.0,
+        adaptive_threshold: 0.02,
+    })?
+
+    if !save_path.is_empty() { s.save_blend_current(save_path)? }
+    let film = baku.Film {
+        width,
+        height,
+        samples: spp,
+        device,
+        engine: "CYCLES",
+        shutter: 0.0,
+        denoise: true,
+    }
+    s.render(film, out_path, 0u32)?
+    s.lint()?
+}

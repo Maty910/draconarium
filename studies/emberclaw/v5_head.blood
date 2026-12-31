@@ -1,0 +1,728 @@
+/// V5c in-place head sculpt. It preserves the authored face and only expands
+/// the source cranium behind the orbital plane in the evaluated head frame.
+namespace emberclaw.v5_head
+
+priv fn is_record(data: [u8], start: u64, end: u64, a: u8, b: u8) -> bool {
+    end - start >= 2u64 && data[start] == a && data[start + 1u64] == b
+}
+
+priv fn skip_ws(data: [u8], i_in: u64, end: u64) -> u64 {
+    let i = i_in
+    while i < end && (data[i] == 32u8 || data[i] == 9u8) { i += 1 }
+    i
+}
+
+priv fn token_end(data: [u8], i_in: u64, end: u64) -> u64 {
+    let i = i_in
+    while i < end && data[i] != 32u8 && data[i] != 9u8 { i += 1 }
+    i
+}
+
+priv fn number(data: [u8], start: u64, end: u64) -> f32 {
+    (std.num.parse_f64(std.text.from_utf8_slice(data[start..end]) ?? "") ?? 0.0).to_f32()
+}
+
+priv fn triple(data: [u8], start: u64, end: u64) -> emberclaw.V3 {
+    let a = skip_ws(data, start, end)
+    let b = token_end(data, a, end)
+    let c = skip_ws(data, b, end)
+    let d = token_end(data, c, end)
+    let e = skip_ws(data, d, end)
+    let g = token_end(data, e, end)
+    emberclaw.v3(number(data, a, b), number(data, c, d), number(data, e, g))
+}
+
+priv fn face_vertex(data: [u8], start: u64, end: u64, base: u64) -> u32 {
+    let token = std.text.from_utf8_slice(data[start..end]) ?? ""
+    let fields = token.split("/")
+    let global = std.num.parse_u64(fields[0]) ?? 0u64
+    (global - base - 1u64).to_u32()
+}
+
+priv fn skull_frame() -> (emberclaw.V3, emberclaw.V3, emberclaw.V3, emberclaw.V3) {
+    let forward = emberclaw.v3(0.716, -0.171, 0.681).unit()
+    let right_raw = emberclaw.v3(-0.677, 0.137, 0.725)
+    let right = right_raw.sub(forward.mul(right_raw.dot(forward))).unit()
+    let up = right.cross(forward).unit()
+    (emberclaw.v3(0.16, 1.16, 0.99), forward, right, up)
+}
+
+priv fn local_coords(p: emberclaw.V3) -> (f32, f32, f32) {
+    let frame = skull_frame()
+    let delta = p.sub(frame.0)
+    (delta.dot(frame.1), delta.dot(frame.2), delta.dot(frame.3))
+}
+
+/// Fitted from the original OBJ pupil/globe vertex shells after applying the
+/// Bloodshot-to-OBJ head frame; the left globe is offset slightly from symmetry.
+pub fn eye_local_center(side: f32) -> emberclaw.V3 {
+    if side > 0.0 {
+        emberclaw.v3(0.121732, 0.062186, 0.193755)
+    } else {
+        emberclaw.v3(-0.122254, 0.064773, 0.193157)
+    }
+}
+
+/// Source-OBJ sphere fits for the two complete globe assemblies, in OBJ space.
+pub fn eye_source_center(side: f32) -> emberclaw.V3 {
+    if side > 0.0 {
+        emberclaw.v3(0.28509003, 1.13106496, 0.85168773)
+    } else {
+        emberclaw.v3(0.03347230, 1.18595609, 1.12865476)
+    }
+}
+
+/// Measured corneal-cap normals in source OBJ space.
+pub fn eye_source_normal(side: f32) -> emberclaw.V3 {
+    if side > 0.0 {
+        emberclaw.v3(0.98919253, -0.14654517, 0.00475959).unit()
+    } else {
+        emberclaw.v3(0.98749060, -0.14770134, -0.05519627).unit()
+    }
+}
+
+pub fn eye_common_forward() -> emberclaw.V3 {
+    emberclaw.v3(0.713983, -0.170518, 0.679082).unit()
+}
+
+pub fn eye_common_focus() -> emberclaw.V3 {
+    let mid = eye_source_center(1.0).add(eye_source_center(-1.0)).mul(0.5)
+    mid.add(eye_common_forward().mul(1.565))
+}
+
+pub fn eye_repositioned_center(side: f32) -> emberclaw.V3 {
+    eye_source_center(side).add(eye_common_forward().mul(0.065))
+}
+
+pub fn eye_soft_focus() -> emberclaw.V3 {
+    let mid = eye_source_center(1.0).add(eye_source_center(-1.0)).mul(0.5)
+    mid.add(eye_common_forward().mul(5.0))
+}
+
+priv fn eye_rotate_between(v: emberclaw.V3, from: emberclaw.V3, to: emberclaw.V3) -> emberclaw.V3 {
+    let cross = from.cross(to)
+    let sin_angle = cross.length()
+    let cos_angle = std.f32.clamp(from.dot(to), -1.0, 1.0)
+    if sin_angle < 1.0e-7 { return v }
+    let axis = cross.mul(1.0 / sin_angle)
+    let angle = std.f32.atan2(sin_angle, cos_angle)
+    v.mul(std.f32.cos(angle))
+        .add(axis.cross(v).mul(std.f32.sin(angle)))
+        .add(axis.mul(axis.dot(v) * (1.0 - std.f32.cos(angle))))
+}
+
+priv fn eye_rotate_to_focus(v: emberclaw.V3, side: f32, focus: emberclaw.V3) -> emberclaw.V3 {
+    eye_rotate_between(v, eye_source_normal(side),
+        focus.sub(eye_repositioned_center(side)).unit())
+}
+
+/// Rodrigues rotation from the measured corneal normal to the shared focus.
+priv fn eye_rotate(v: emberclaw.V3, side: f32) -> emberclaw.V3 {
+    eye_rotate_to_focus(v, side, eye_common_focus())
+}
+
+/// Rigid point transform for the eye, iris, pupil, highlight, or associated lid.
+pub fn eye_assembly_point(p: emberclaw.V3, side: f32) -> emberclaw.V3 {
+    eye_repositioned_center(side).add(eye_rotate(p.sub(eye_source_center(side)), side))
+}
+
+/// Undo the original H eye fit, allowing an isolated edit to start from I's OBJ.
+pub fn eye_assembly_source_point(p: emberclaw.V3, side: f32) -> emberclaw.V3 {
+    let from = eye_source_normal(side)
+    let to = eye_common_focus().sub(eye_repositioned_center(side)).unit()
+    let local = eye_rotate_between(p.sub(eye_repositioned_center(side)), to, from)
+    eye_source_center(side).add(local)
+}
+
+pub fn eye_assembly_source_normal(n: emberclaw.V3, side: f32) -> emberclaw.V3 {
+    let from = eye_source_normal(side)
+    let to = eye_common_focus().sub(eye_repositioned_center(side)).unit()
+    eye_rotate_between(n, to, from).unit()
+}
+
+/// Rotate an authored normal with the same rigid eye transform.
+pub fn eye_assembly_normal(n: emberclaw.V3, side: f32) -> emberclaw.V3 {
+    eye_rotate(n, side).unit()
+}
+
+pub fn eye_soft_assembly_point(p: emberclaw.V3, side: f32) -> emberclaw.V3 {
+    let local = eye_canonical_rotate(p.sub(eye_source_center(side)), side)
+    let aim = eye_soft_focus().sub(eye_repositioned_center(side)).unit()
+    eye_repositioned_center(side).add(
+        eye_rotate_between(local, eye_common_forward(), aim))
+}
+
+pub fn eye_soft_assembly_normal(n: emberclaw.V3, side: f32) -> emberclaw.V3 {
+    let shared = eye_canonical_rotate(n, side)
+    let aim = eye_soft_focus().sub(eye_repositioned_center(side)).unit()
+    eye_rotate_between(shared, eye_common_forward(), aim).unit()
+}
+
+priv fn eye_canonical_rotate(v: emberclaw.V3, side: f32) -> emberclaw.V3 {
+    let source_normal = eye_source_normal(side)
+    let source_up_raw = skull_frame().3
+    let source_up = source_up_raw.sub(source_normal.mul(source_up_raw.dot(source_normal))).unit()
+    let source_right = source_up.cross(source_normal).unit()
+    let target_forward = eye_common_forward()
+    let target_up = source_up_raw.sub(target_forward.mul(source_up_raw.dot(target_forward))).unit()
+    let target_right = target_up.cross(target_forward).unit()
+    target_right.mul(v.dot(source_right))
+        .add(target_up.mul(v.dot(source_up)))
+        .add(target_forward.mul(v.dot(source_normal)))
+}
+
+priv fn eye_lid_rotate(v: emberclaw.V3) -> emberclaw.V3 {
+    let from = eye_source_normal(1.0).add(eye_source_normal(-1.0)).unit()
+    eye_rotate_between(v, from, eye_common_forward())
+}
+
+/// The lid shells follow one common head-facing frame, not each globe's gaze
+/// rotation. Their fitted centers still coincide with the repositioned globes.
+pub fn eye_lid_assembly_point(p: emberclaw.V3, side: f32) -> emberclaw.V3 {
+    let local = p.sub(eye_source_center(side))
+    eye_repositioned_center(side).add(eye_canonical_rotate(local, side))
+}
+
+pub fn eye_lid_assembly_normal(n: emberclaw.V3, side: f32) -> emberclaw.V3 {
+    eye_canonical_rotate(n, side).unit()
+}
+
+pub fn eye_lid_side_for_index(index: u64) -> f32 {
+    if index < 529u64 { 1.0 } else { -1.0 }
+}
+
+/// Assign a combined eyelid object's vertex to its nearest fitted globe center.
+pub fn eye_side_for_point(p: emberclaw.V3) -> f32 {
+    if p.sub(eye_source_center(1.0)).length() <= p.sub(eye_source_center(-1.0)).length() {
+        1.0
+    } else {
+        -1.0
+    }
+}
+
+/// Head-local metres (forward, lateral, vertical) to the 1.55x-scaled SDF space.
+priv fn sd(f: f32, l: f32, v: f32) -> emberclaw.V3 {
+    emberclaw.v3(l / 1.55, (v + 0.10) / 1.55, (f + 0.30) / 1.55)
+}
+
+/// One short, convex reptilian wedge replaces the earlier nasal bulb, nasal tip
+/// and paired lip capsules. A single elliptical taper keeps the profile on one
+/// curve and the plan view on one rounded V; there is no central notch.
+priv fn push_wedge_snout(mut field: emberclaw.Field) {
+    emberclaw.field_push(mut field, .Tube {
+        a: sd(0.08, 0.0, -0.030), b: sd(0.19, 0.0, -0.045),
+        ax: 0.115 / 1.55, ay: 0.215 / 1.55, bx: 0.052 / 1.55, by: 0.115 / 1.55,
+    }, 0.050)
+}
+
+/// A continuous low superciliary arch hugging the orbital rim instead of three
+/// separate spheres. Outward offset is positive away from the midline.
+priv fn push_brow_arches(mut field: emberclaw.Field) {
+    let offs: [f32; 6] = [-0.045, -0.022, 0.004, 0.030, 0.052, 0.066]
+    let ups: [f32; 6] = [0.098, 0.109, 0.113, 0.108, 0.094, 0.072]
+    let zs: [f32; 6] = [0.172, 0.178, 0.182, 0.180, 0.176, 0.170]
+    let rs: [f32; 6] = [0.016, 0.018, 0.019, 0.019, 0.018, 0.016]
+    for side in [1.0f32, -1.0f32] {
+        let eye = eye_local_center(side)
+        let pts: Vec<emberclaw.V3> = []
+        let radii: Vec<f32> = []
+        for i in 0..6u64 {
+            pts.push(emberclaw.v3(eye.x + side * offs[i], eye.y + ups[i], zs[i]))
+            radii.push(rs[i])
+        }
+        emberclaw.field_push(mut field, .Sweep { pts, radii }, 0.060)
+    }
+}
+
+/// Bloodshot's authored head union, copied in source order before either orbital
+/// seat is subtracted. Globe centers match the original OBJ; the lid-roll arcs
+/// remain Bloodshot-authored and are translated with their corresponding globe.
+pub fn temporal_base_field() -> emberclaw.Field {
+    let field = emberclaw.field_new()
+    emberclaw.field_push(mut field, .Sphere { center: emberclaw.v3(0.0, 0.050, 0.070), radius: 0.170 }, 0.0)
+    emberclaw.field_push(mut field, .Box { center: emberclaw.v3(0.0, 0.050, 0.074), half: emberclaw.v3(0.090, 0.040, 0.060), radius: 0.108 }, 0.075)
+    emberclaw.field_push(mut field, .Sphere { center: emberclaw.v3(0.0, 0.104, 0.142), radius: 0.110 }, 0.085)
+    emberclaw.field_push(mut field, .Capsule { a: emberclaw.v3(-0.056, 0.112, 0.134), b: emberclaw.v3(0.056, 0.112, 0.134), radius: 0.088 }, 0.085)
+    emberclaw.field_push(mut field, .Sphere { center: emberclaw.v3(0.0, 0.052, 0.204), radius: 0.084 }, 0.078)
+    if WEDGE_SNOUT {
+        push_wedge_snout(mut field)
+    } else {
+        push_old_snout(mut field)
+    }
+    for side in [1.0f32, -1.0f32] {
+        emberclaw.field_push(mut field, .Sphere { center: emberclaw.v3(0.126 * side, -0.016, 0.136), radius: 0.090 }, 0.078)
+        emberclaw.field_push(mut field, .Sphere { center: emberclaw.v3(0.108 * side, -0.052, 0.092), radius: 0.080 }, 0.078)
+        emberclaw.field_push(mut field, .Sphere { center: emberclaw.v3(0.130 * side, -0.004, 0.178), radius: 0.044 }, 0.068)
+    }
+    push_brow_arches(mut field)
+    for side in [1.0f32, -1.0f32] {
+        emberclaw.field_push(mut field, .Sphere { center: emberclaw.v3(0.166 * side, 0.016, 0.172), radius: 0.050 }, 0.060)
+        emberclaw.field_push(mut field, .Sphere { center: emberclaw.v3(0.184 * side, 0.098, 0.162), radius: 0.046 }, 0.060)
+        if ORBIT_FIX {
+            emberclaw.field_push(mut field, .Sphere { center: emberclaw.v3(0.197 * side, 0.072, 0.162), radius: 0.042 }, 0.050)
+        }
+    }
+    let upper: [[f32; 4]; 10] = [
+        [-0.064, 0.0080, 0.0965, 0.0040], [-0.053, 0.0300, 0.0975, 0.0052],
+        [-0.040, 0.0440, 0.0980, 0.0062], [-0.024, 0.0560, 0.0985, 0.0072],
+        [-0.006, 0.0660, 0.0985, 0.0080], [0.012, 0.0715, 0.0985, 0.0084],
+        [0.034, 0.0715, 0.0980, 0.0080], [0.055, 0.0670, 0.0975, 0.0072],
+        [0.069, 0.0520, 0.0965, 0.0058], [0.080, 0.0330, 0.0965, 0.0044],
+    ]
+    let lower: [[f32; 4]; 10] = [
+        [-0.064, -0.0040, 0.0965, 0.0034], [-0.050, -0.0280, 0.0975, 0.0038],
+        [-0.032, -0.0480, 0.0975, 0.0042], [-0.010, -0.0600, 0.0980, 0.0044],
+        [0.014, -0.0660, 0.0980, 0.0048], [0.038, -0.0640, 0.0980, 0.0044],
+        [0.058, -0.0580, 0.0975, 0.0042], [0.072, -0.0440, 0.0975, 0.0038],
+        [0.079, 0.0000, 0.0965, 0.0034], [0.079, 0.0280, 0.0965, 0.0030],
+    ]
+    // Original eye globe shell is ~78.35 mm; 1.5 mm clearance avoids both
+    // intersection and the dark annular gap produced by the old 93.8 mm seat.
+    let seat = 0.07985
+    for side in [1.0f32, -1.0f32] {
+        let eye = eye_local_center(side)
+        for arc in [upper, lower] {
+            let prev = emberclaw.v3(0.0, 0.0, 0.0)
+            let prev_radius = 0.0f32
+            for j in 0..15u64 {
+                let u = j.to_f32() / 14.0 * 9.0
+                let i = std.num.min<u64>(std.f32.floor(u).to_u64(), 8u64)
+                let t = u - i.to_f32()
+                let a = arc[i]
+                let b = arc[i + 1u64]
+                let xf_raw = std.f32.lerp(a[0], b[0], t)
+                let xf = if ORBIT_FIX && xf_raw > 0.0 { xf_raw * 0.92 } else { xf_raw }
+                let yf = std.f32.lerp(a[1], b[1], t)
+                let rho = std.f32.lerp(a[2], b[2], t)
+                let radius_raw = std.f32.lerp(a[3], b[3], t)
+                let radius = if ORBIT_FIX { radius_raw * 1.15 } else { radius_raw }
+                let radial = std.f32.sqrt(xf * xf + yf * yf)
+                let zf = std.f32.sqrt(std.f32.max(0.089 * 0.089 - radial * radial, 0.0))
+                let theta_margin = std.f32.acos(std.f32.clamp(zf / 0.089, -1.0, 1.0))
+                let psi = std.f32.atan2(yf, xf)
+                let cos_delta = std.f32.clamp((seat * seat + rho * rho - radius * radius) / (2.0 * seat * rho), -1.0, 1.0)
+                let theta_center = theta_margin + std.f32.acos(cos_delta)
+                let p = eye.add(emberclaw.v3(
+                    side * rho * std.f32.sin(theta_center) * std.f32.cos(psi),
+                    rho * std.f32.sin(theta_center) * std.f32.sin(psi),
+                    rho * std.f32.cos(theta_center),
+                ))
+                if j > 0u64 {
+                    emberclaw.field_push(mut field, .Capsule { a: prev, b: p, radius: 0.5 * (prev_radius + radius) }, 0.055)
+                }
+                prev = p
+                prev_radius = radius
+            }
+        }
+    }
+    field
+}
+
+priv fn smooth_max(a: f32, b: f32, k: f32) -> f32 {
+    -emberclaw.smin(-a, -b, k)
+}
+
+/// Oval nostril metric in SDF space: lateral/vertical/depth radii, canted in the
+/// lateral-vertical plane so each opening reads as a small comma, not a pinhole.
+priv fn nostril_metric(p: emberclaw.V3, side: f32, rl: f32, rv: f32, rd: f32, back: f32) -> f32 {
+    // Opening faces forward and outward (35 deg yaw); `back` slides the centre
+    // inward along that axis so the collar sits just under the skin.
+    let yaw = 0.61
+    let n = emberclaw.v3(side * std.f32.sin(yaw), 0.0, std.f32.cos(yaw))
+    let t = emberclaw.v3(std.f32.cos(yaw), 0.0, -side * std.f32.sin(yaw))
+    let c = sd(0.214, 0.032 * side, 0.040).sub(n.mul(back))
+    let d = p.sub(c)
+    let a = d.dot(t)
+    let b = d.y
+    let g = d.dot(n)
+    std.f32.sqrt((a / rl) * (a / rl) + (b / rv) * (b / rv) + (g / rd) * (g / rd))
+}
+
+/// Mouth line height in head-local metres: lowest at the tip, rising toward the
+/// commissure and curling up at the corners for a slight smile.
+pub fn mouth_line(f: f32, l: f32) -> f32 {
+    let rear = std.f32.clamp(0.26 - f, 0.0, 0.32)
+    let corner = std.f32.min(std.f32.max(l.abs() - 0.08, 0.0), 0.12)
+    -0.105 + 0.09 * rear + 2.0 * corner * corner
+}
+
+/// Exact base field with each orbital sphere clipped before its lateral exit.
+/// The authored front aperture stays open (+Y), while the temple opening becomes
+/// a blind recess capped inside the skull. Nostril cuts retain source parameters.
+pub fn head_field_eval(field: emberclaw.Field, p: emberclaw.V3) -> f32 {
+    let result = emberclaw.field_eval(field, p)
+    for side in [1.0f32, -1.0f32] {
+        let eye = eye_local_center(side)
+        let sphere = p.sub(eye).length() - 0.07985
+        // The lateral view through the orbital aperture is intentional; stop
+        // the blind pocket just beyond the measured lid arc.
+        let lateral_limit = side * p.sub(eye).x - 0.070
+        let rear_limit = (eye.z - 0.030) - p.z
+        let clipped_cut = smooth_max(smooth_max(sphere, lateral_limit, 0.008), rear_limit, 0.020)
+        result = -emberclaw.smin(-result, clipped_cut, 0.008)
+        if WEDGE_SNOUT {
+            let collar = (nostril_metric(p, side, 0.0170, 0.0130, 0.0170, 0.004) - 1.0) * 0.0130
+            result = emberclaw.smin(result, collar, 0.008)
+            let nostril = (nostril_metric(p, side, 0.0105, 0.0085, 0.0150, -0.008) - 1.0) * 0.0085
+            result = -emberclaw.smin(-result, nostril, 0.0060)
+        } else {
+            let nd = p.sub(emberclaw.v3(0.026 * side, 0.035, 0.337))
+            let nc = std.f32.cos(0.24)
+            let ns = std.f32.sin(0.24) * side
+            let nlat = nd.x * nc + nd.y * ns
+            let nver = -nd.x * ns + nd.y * nc
+            let nm = std.f32.sqrt((nlat / 0.0105) * (nlat / 0.0105) + (nver / 0.0070) * (nver / 0.0070) + (nd.z / 0.014) * (nd.z / 0.014))
+            result = -emberclaw.smin(-result, (nm - 1.0) * 0.0070, 0.0100)
+        }
+    }
+    if WEDGE_SNOUT {
+        let f = p.z * 1.55 - 0.30
+        let l = p.x * 1.55
+        let v = p.y * 1.55 - 0.10
+        let fade = emberclaw.smoothstep(0.0, 0.07, f)
+        let m = -0.60 + (mouth_line(f, l) + 0.60) * fade
+        result = smooth_max(result, (m - v) / 1.55, 0.012)
+    }
+    result
+}
+
+priv fn world_head_point(p: emberclaw.V3) -> emberclaw.V3 {
+    let frame = skull_frame()
+    frame.0.add(frame.1.mul(p.z * 1.55 - 0.30))
+        .add(frame.2.mul(-p.x * 1.55))
+        .add(frame.3.mul(p.y * 1.55 - 0.10))
+}
+
+/// Uniform Taubin smoothing for the head. The shared body smoother fades out
+/// below y=0.09 for the hand, which would leave this skull untouched.
+priv fn smooth_head(mut m: emberclaw.Mesh, passes: u64) {
+    let n = m.positions.len()
+    let tris = m.indices.len() / 3
+    let acc: Vec<emberclaw.V3> = Vec.with_capacity<emberclaw.V3>(n)
+    let cnt: Vec<f32> = Vec.with_capacity<f32>(n)
+    for _ in 0..passes {
+        for phase in 0..2u64 {
+            let factor = if phase == 0u64 { 0.42f32 } else { -0.43f32 }
+            acc.clear()
+            cnt.clear()
+            for _ in 0..n {
+                acc.push(emberclaw.v3(0.0, 0.0, 0.0))
+                cnt.push(0.0)
+            }
+            for t in 0..tris {
+                let i0 = m.indices[3 * t].to_u64()
+                let i1 = m.indices[3 * t + 1].to_u64()
+                let i2 = m.indices[3 * t + 2].to_u64()
+                let p0 = m.positions[i0]
+                let p1 = m.positions[i1]
+                let p2 = m.positions[i2]
+                acc[i0] = acc[i0].add(p1).add(p2)
+                cnt[i0] = cnt[i0] + 2.0
+                acc[i1] = acc[i1].add(p0).add(p2)
+                cnt[i1] = cnt[i1] + 2.0
+                acc[i2] = acc[i2].add(p0).add(p1)
+                cnt[i2] = cnt[i2] + 2.0
+            }
+            for i in 0..n {
+                if cnt[i] > 0.5 {
+                    let avg = acc[i].mul(1.0 / cnt[i])
+                    m.positions[i] = m.positions[i].add(avg.sub(m.positions[i]).mul(factor))
+                }
+            }
+        }
+    }
+}
+
+priv fn remesh_head() -> emberclaw.Mesh fails { emberclaw.MeshError } {
+    let field = temporal_base_field()
+    let lo = emberclaw.v3(-0.272, -0.167, -0.132)
+    let nx = 137u64
+    let ny = 108u64
+    let nz = 139u64
+    let step = 0.0040f32
+    let values: Vec<f32> = Vec.with_capacity<f32>((nx + 1u64) * (ny + 1u64) * (nz + 1u64))
+    for iz in 0..(nz + 1u64) {
+        for iy in 0..(ny + 1u64) {
+            for ix in 0..(nx + 1u64) {
+                let p = lo.add(emberclaw.v3(ix.to_f32() * step, iy.to_f32() * step, iz.to_f32() * step))
+                values.push(head_field_eval(field, p))
+            }
+        }
+    }
+    let mesh = emberclaw.march_samples(values.view_of(), emberclaw.GridConfig {
+        cell: step, margin: 0.0, smooth_passes: 0u64,
+        max_tris: 1_200_000u32, max_samples: 2_600_000u32,
+    }, lo, nx, ny, nz)?
+    smooth_head(mut mesh, 2u64)
+    for i in 0..mesh.positions.len() {
+        mesh.positions[i] = world_head_point(mesh.positions[i])
+    }
+    emberclaw.recompute_normals(mut mesh)
+    mesh
+}
+
+priv fn muzzle_weight(forward: f32, lateral: f32, vertical: f32, lower: bool) -> f32 {
+    let front = emberclaw.smoothstep(-0.015, 0.125, forward)
+    let center = 1.0 - emberclaw.smoothstep(0.075, 0.255, lateral.abs())
+    let height = if lower {
+        emberclaw.smoothstep(-0.34, -0.255, vertical)
+            * (1.0 - emberclaw.smoothstep(-0.075, 0.005, vertical))
+    } else {
+        emberclaw.smoothstep(-0.255, -0.17, vertical)
+            * (1.0 - emberclaw.smoothstep(-0.005, 0.075, vertical))
+    }
+    front * center * height
+}
+
+/// Surface deformation for the source head: temporal walls close behind the
+/// eye plane, while the central lower muzzle advances without moving the eyes.
+pub fn deform_head_vertex(p: emberclaw.V3) -> emberclaw.V3 {
+    let frame = skull_frame()
+    let coords = local_coords(p)
+    let forward = coords.0
+    let lateral = coords.1
+    let vertical = coords.2
+    let rear = 1.0 - emberclaw.smoothstep(-0.34, -0.12, forward)
+    let crown = emberclaw.smoothstep(-0.20, -0.04, vertical)
+    let rear_depth = rear * (0.015 + 0.090 * crown)
+    let back = forward - rear_depth
+    let wide = lateral * (1.0 + 0.13 * rear * crown)
+    let tall = vertical * (1.0 + 0.08 * rear * crown)
+    let muzzle = 0.055 * muzzle_weight(forward, lateral, vertical, false)
+    frame.0.add(frame.1.mul(back + muzzle))
+        .add(frame.2.mul(wide))
+        .add(frame.3.mul(tall))
+}
+
+/// Variant I keeps H's orbital and facial anchors but replaces its large,
+/// rearward crown push with a lower vault, temple breadth, and a soft nape fade.
+priv fn deform_head_vertex_i_old(p: emberclaw.V3) -> emberclaw.V3 {
+    let frame = skull_frame()
+    let coords = local_coords(p)
+    let forward = coords.0
+    let lateral = coords.1
+    let vertical = coords.2
+    let rear = 1.0 - emberclaw.smoothstep(-0.40, -0.04, forward)
+    let crown = emberclaw.smoothstep(-0.10, 0.13, vertical)
+    let nape = 1.0 - emberclaw.smoothstep(-0.34, -0.12, vertical)
+    let rear_contract = rear * (0.012 + 0.030 * crown + 0.005 * nape)
+    let temple_front = emberclaw.smoothstep(-0.24, -0.04, forward)
+        * (1.0 - emberclaw.smoothstep(0.10, 0.22, forward))
+        * emberclaw.smoothstep(-0.08, 0.04, vertical)
+        * (1.0 - emberclaw.smoothstep(0.17, 0.28, vertical))
+    let temple_edge = emberclaw.smoothstep(0.035, 0.13, lateral.abs())
+    let temple_width = lateral.signum() * 0.018 * temple_front * temple_edge
+    let dome = rear * emberclaw.smoothstep(0.06, 0.19, vertical)
+    let rear_width = lateral * (1.0 - 0.10 * rear * crown)
+    let dome_lower = 0.012 * dome
+    let snout_center = 1.0 - emberclaw.smoothstep(0.075, 0.105, lateral.abs())
+    let snout_taper = emberclaw.smoothstep(0.045, 0.27, forward)
+        * (1.0 - emberclaw.smoothstep(0.35, 0.47, forward)) * snout_center
+    let snout_width = lateral * (1.0 - 0.23 * snout_taper)
+    let nose_midline = 0.040
+    let snout_height = nose_midline + (vertical - nose_midline) * (1.0 - 0.10 * snout_taper)
+    let bridge_band = emberclaw.smoothstep(0.025, 0.075, vertical)
+        * (1.0 - emberclaw.smoothstep(0.135, 0.205, vertical))
+    let bridge_center = 1.0 - emberclaw.smoothstep(0.065, 0.10, lateral.abs())
+    let bridge_lift = 0.009 * emberclaw.smoothstep(0.025, 0.105, forward)
+        * (1.0 - emberclaw.smoothstep(0.20, 0.31, forward))
+        * bridge_band * bridge_center
+    let muzzle = 0.055 * muzzle_weight(forward, lateral, vertical, false)
+    frame.0.add(frame.1.mul(forward + rear_contract + muzzle))
+        .add(frame.2.mul(rear_width + temple_width + (snout_width - lateral)))
+        .add(frame.3.mul(snout_height * (1.0 - 0.070 * dome) - dome_lower + bridge_lift))
+}
+
+priv fn deform_head_vertex_i_wedge(p: emberclaw.V3) -> emberclaw.V3 {
+    let frame = skull_frame()
+    let coords = local_coords(p)
+    let forward = coords.0
+    let lateral = coords.1
+    let vertical = coords.2
+    let rear = 1.0 - emberclaw.smoothstep(-0.40, -0.04, forward)
+    let crown = emberclaw.smoothstep(-0.10, 0.13, vertical)
+    let nape = 1.0 - emberclaw.smoothstep(-0.34, -0.12, vertical)
+    let rear_contract = rear * (0.012 + 0.030 * crown + 0.005 * nape)
+    let temple_front = emberclaw.smoothstep(-0.24, -0.04, forward)
+        * (1.0 - emberclaw.smoothstep(0.10, 0.22, forward))
+        * emberclaw.smoothstep(-0.08, 0.04, vertical)
+        * (1.0 - emberclaw.smoothstep(0.17, 0.28, vertical))
+    let temple_edge = emberclaw.smoothstep(0.035, 0.13, lateral.abs())
+    let temple_width = lateral.signum() * 0.018 * temple_front * temple_edge
+    let dome = rear * emberclaw.smoothstep(0.06, 0.19, vertical)
+    let rear_width = lateral * (1.0 - 0.10 * rear * crown)
+    let dome_lower = 0.012 * dome
+    frame.0.add(frame.1.mul(forward + rear_contract))
+        .add(frame.2.mul(rear_width + temple_width))
+        .add(frame.3.mul(vertical * (1.0 - 0.070 * dome) - dome_lower))
+}
+
+/// Lower jaw and dental pieces follow the new wedge: the chin is shortened and
+/// narrowed toward the tip, the whole mandible is lifted a hair into the upper
+/// lip, and the commissure curls up with the mouth line. Upper teeth are tucked
+/// above the lip so the mouth reads as one clean curve.
+priv fn deform_muzzle_piece_old(name: str, p: emberclaw.V3) -> emberclaw.V3 {
+    let coords = local_coords(p)
+    let lower_weight = muzzle_weight(coords.0, coords.1, coords.2, true)
+    let amount = if name == "jaw" {
+        0.0535 * lower_weight
+    } else if name == "teeth_jaw" {
+        0.0535 * lower_weight
+    } else if name == "teeth_head" {
+        0.055 * muzzle_weight(coords.0, coords.1, coords.2, false)
+    } else {
+        0.0
+    }
+    let jaw_lift = 0.0
+    p.add(skull_frame().1.mul(amount)).add(skull_frame().3.mul(jaw_lift))
+}
+
+priv fn deform_muzzle_piece_wedge(name: str, p: emberclaw.V3) -> emberclaw.V3 {
+    let frame = skull_frame()
+    let coords = local_coords(p)
+    let f = coords.0
+    let l = coords.1
+    let v = coords.2
+    if name == "jaw" || name == "teeth_jaw" {
+        let w = muzzle_weight(f, l, v, true)
+        let taper = emberclaw.smoothstep(0.0, 0.20, f)
+        let l2 = l * (1.0 - 0.50 * taper)
+        let comp = 1.0 - 0.40 * emberclaw.smoothstep(-0.02, 0.10, f)
+        let top = -0.100
+        let v2 = if v < top { top + (v - top) * comp } else { v }
+        let corner = std.f32.min(std.f32.max(l2.abs() - 0.08, 0.0), 0.12)
+        let lift = 0.026 + 2.0 * corner * corner * emberclaw.smoothstep(-0.02, 0.08, f)
+        frame.0.add(frame.1.mul(f + 0.044 * w))
+            .add(frame.2.mul(l2))
+            .add(frame.3.mul(v2 + lift))
+    } else if name == "teeth_head" {
+        p.add(frame.3.mul(0.12))
+    } else {
+        p
+    }
+}
+
+priv fn deepen_rear(p: emberclaw.V3) -> emberclaw.V3 {
+    deform_head_vertex(p)
+}
+
+/// Rebuild only the source `o head` mesh with a restrained posterior expansion.
+/// Facial vertices around the original eyes, nostrils and mouth are unchanged.
+pub fn mesh_from_obj(source: [u8]) -> emberclaw.Mesh fails { emberclaw.MeshError } {
+    mesh_from_obj_variant(source, false)?
+}
+
+/// Rebuild the head with Variant I while preserving H as the comparison path.
+pub fn mesh_from_obj_i(source: [u8]) -> emberclaw.Mesh fails { emberclaw.MeshError } {
+    mesh_from_obj_variant(source, true)?
+}
+
+priv fn mesh_from_obj_variant(source: [u8], variant_i: bool) -> emberclaw.Mesh fails { emberclaw.MeshError } {
+    let m = emberclaw.mesh_new()
+    let object = ""
+    let in_head = false
+    let found_head = false
+    let global_vertex = 0u64
+    let base_vertex = 0u64
+    let i = 0u64
+    while i < source.len {
+        let start = i
+        while i < source.len && source[i] != 10u8 { i += 1 }
+        let end = i
+        if i < source.len { i += 1 }
+        let cend = if end > start && source[end - 1u64] == 13u8 { end - 1u64 } else { end }
+        if is_record(source, start, cend, 111u8, 32u8) {
+            let a = skip_ws(source, start + 2u64, cend)
+            object = std.text.from_utf8_slice(source[a..cend]) ?? ""
+            in_head = object == "head"
+            if in_head && !found_head {
+                found_head = true
+                base_vertex = global_vertex
+            }
+        } else if is_record(source, start, cend, 118u8, 32u8) {
+            if in_head {
+                m.positions.push(triple(source, start + 2u64, cend))
+            }
+            global_vertex += 1u64
+        } else if in_head && is_record(source, start, cend, 102u8, 32u8) {
+            let at = start + 2u64
+            let first_end = token_end(source, skip_ws(source, at, cend), cend)
+            if first_end < cend {
+                let first = face_vertex(source, skip_ws(source, at, cend), first_end, base_vertex)
+                let second_start = skip_ws(source, first_end, cend)
+                let second_end = token_end(source, second_start, cend)
+                if second_start < cend && second_end < cend {
+                    let second = face_vertex(source, second_start, second_end, base_vertex)
+                    let third_start = skip_ws(source, second_end, cend)
+                    let third_end = token_end(source, third_start, cend)
+                    if third_start < cend {
+                        let third = face_vertex(source, third_start, third_end, base_vertex)
+                        m.indices.push(first)
+                        m.indices.push(second)
+                        m.indices.push(third)
+                        let prev = third
+                        let scan = third_end
+                        while scan < cend {
+                            let a = skip_ws(source, scan, cend)
+                            if a >= cend { break }
+                            let b = token_end(source, a, cend)
+                            let next = face_vertex(source, a, b, base_vertex)
+                            m.indices.push(first)
+                            m.indices.push(prev)
+                            m.indices.push(next)
+                            prev = next
+                            scan = b
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !found_head || m.positions.len() == 0u64 || m.indices.len() == 0u64 {
+        fail .BadInput
+    }
+    let rebuilt = remesh_head()?
+    for j in 0..rebuilt.positions.len() {
+        rebuilt.positions[j] = if variant_i {
+            deform_head_vertex_i(rebuilt.positions[j])
+        } else {
+            deepen_rear(rebuilt.positions[j])
+        }
+    }
+    emberclaw.recompute_normals(mut rebuilt)
+    rebuilt
+}
+
+
+
+/// Selects the muzzle family. false = the original repo snout (bridge capsule,
+/// nasal bulb, lip capsules, forward muzzle push); true = the narrow juvenile wedge.
+priv const WEDGE_SNOUT: bool = false
+
+/// Pulls the outer end of both orbital rims inward and thickens them so the
+/// globe is framed by the orbit instead of reading as a disc on the cheek.
+priv const ORBIT_FIX: bool = true
+
+/// Public dispatchers keep the old call sites unchanged.
+pub fn deform_head_vertex_i(p: emberclaw.V3) -> emberclaw.V3 {
+    if wedge_enabled() { deform_head_vertex_i_wedge(p) } else { deform_head_vertex_i_old(p) }
+}
+
+pub fn deform_muzzle_piece(name: str, p: emberclaw.V3) -> emberclaw.V3 {
+    if wedge_enabled() { deform_muzzle_piece_wedge(name, p) } else { deform_muzzle_piece_old(name, p) }
+}
+
+priv fn push_old_snout(mut field: emberclaw.Field) {
+    emberclaw.field_push(mut field, .Capsule { a: emberclaw.v3(0.0, 0.112, 0.145), b: emberclaw.v3(0.0, 0.057, 0.286), radius: 0.050 }, 0.052)
+    emberclaw.field_push(mut field, .Sphere { center: emberclaw.v3(0.0, 0.025, 0.251), radius: 0.083 }, 0.076)
+    emberclaw.field_push(mut field, .Capsule { a: emberclaw.v3(0.0, 0.029, 0.291), b: emberclaw.v3(0.0, 0.027, 0.316), radius: 0.041 }, 0.048)
+    for side in [1.0f32, -1.0f32] {
+        emberclaw.field_push(mut field, .Sphere { center: emberclaw.v3(0.078 * side, -0.002, 0.268), radius: 0.056 }, 0.055)
+        emberclaw.field_push(mut field, .Capsule { a: emberclaw.v3(0.040 * side, -0.030, 0.3325), b: emberclaw.v3(0.084 * side, -0.024, 0.300), radius: 0.030 }, 0.040)
+        emberclaw.field_push(mut field, .Capsule { a: emberclaw.v3(0.084 * side, -0.024, 0.300), b: emberclaw.v3(0.116 * side, -0.015, 0.238), radius: 0.027 }, 0.040)
+    }
+}
+
+/// True when the narrow juvenile wedge snout is active (v10); false keeps the
+/// original repo snout (v9). Tests select their expectations from this.
+pub fn wedge_enabled() -> bool { WEDGE_SNOUT }

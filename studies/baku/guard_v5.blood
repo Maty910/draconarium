@@ -1,0 +1,1418 @@
+/// V5 guard performance study. `/tmp/opencode/irval-wyvern-720.jpeg` is used
+/// only as a static reference for an arched-neck, winged resting posture; no
+/// animated movement was observed or is claimed from that image. Morph inputs follow
+/// `studies/emberclaw/V5_MOTION_CONTRACT.md`.
+namespace draconarium.studies.baku.guard_v5
+
+priv const CYCLE: f32 = 12.0
+priv const DEFAULT_BODY: str = "/tmp/opencode/draco-v5-compact/body.obj"
+priv const DEFAULT_PARTS: str = "/tmp/opencode/draco-v5-compact/emberclaw.obj"
+priv const DEFAULT_CHANNELS: str = "/tmp/opencode/draco-v5-seam-validation"
+
+@derive(Copy)
+priv struct M3 { pub e: [f32; 9] }
+
+@derive(Copy)
+priv struct Aff { pub r: M3, pub t: [f32; 3] }
+
+priv fn m_identity() -> M3 {
+    M3 { e: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] }
+}
+
+priv fn m_mul(a: M3, b: M3) -> M3 {
+    let e: [f32; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for i in 0..3 {
+        for j in 0..3 {
+            let sum = 0.0f32
+            for k in 0..3 { sum += a.e[i * 3 + k] * b.e[k * 3 + j] }
+            e[i * 3 + j] = sum
+        }
+    }
+    M3 { e }
+}
+
+priv fn m_vec(a: M3, v: [f32; 3]) -> [f32; 3] {
+    [
+        a.e[0] * v[0] + a.e[1] * v[1] + a.e[2] * v[2],
+        a.e[3] * v[0] + a.e[4] * v[1] + a.e[5] * v[2],
+        a.e[6] * v[0] + a.e[7] * v[1] + a.e[8] * v[2],
+    ]
+}
+
+priv fn m_inv(a: M3) -> M3 {
+    let m = a.e
+    let c00 = m[4] * m[8] - m[5] * m[7]
+    let c01 = m[5] * m[6] - m[3] * m[8]
+    let c02 = m[3] * m[7] - m[4] * m[6]
+    let det = m[0] * c00 + m[1] * c01 + m[2] * c02
+    let inv = if std.f32.abs(det) > 1.0e-12 { 1.0 / det } else { 0.0 }
+    M3 { e: [
+        c00 * inv,
+        (m[2] * m[7] - m[1] * m[8]) * inv,
+        (m[1] * m[5] - m[2] * m[4]) * inv,
+        c01 * inv,
+        (m[0] * m[8] - m[2] * m[6]) * inv,
+        (m[2] * m[3] - m[0] * m[5]) * inv,
+        c02 * inv,
+        (m[1] * m[6] - m[0] * m[7]) * inv,
+        (m[0] * m[4] - m[1] * m[3]) * inv,
+    ] }
+}
+
+priv fn m_rot_axis(axis: [f32; 3], angle: f32) -> M3 {
+    let l = std.f32.sqrt(axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2])
+    let x = axis[0] / l
+    let y = axis[1] / l
+    let z = axis[2] / l
+    let c = std.f32.cos(angle)
+    let s = std.f32.sin(angle)
+    let t = 1.0 - c
+    M3 { e: [
+        t * x * x + c, t * x * y - s * z, t * x * z + s * y,
+        t * x * y + s * z, t * y * y + c, t * y * z - s * x,
+        t * x * z - s * y, t * y * z + s * x, t * z * z + c,
+    ] }
+}
+
+/// Blender XYZ Euler extraction with R = Rz * Ry * Rx, matching V4.
+priv fn m_euler_xyz(r: M3) -> [f32; 3] {
+    let sy = std.f32.clamp(-r.e[6], -1.0, 1.0)
+    let ry = std.f32.asin(sy)
+    let cy = std.f32.cos(ry)
+    if std.f32.abs(cy) > 1.0e-5 {
+        [std.f32.atan2(r.e[7], r.e[8]), ry, std.f32.atan2(r.e[3], r.e[0])]
+    } else {
+        [std.f32.atan2(-r.e[5], r.e[4]), ry, 0.0]
+    }
+}
+
+priv fn aff_compose(a: Aff, b: Aff) -> Aff {
+    Aff { r: m_mul(a.r, b.r), t: [
+        a.r.e[0] * b.t[0] + a.r.e[1] * b.t[1] + a.r.e[2] * b.t[2] + a.t[0],
+        a.r.e[3] * b.t[0] + a.r.e[4] * b.t[1] + a.r.e[5] * b.t[2] + a.t[1],
+        a.r.e[6] * b.t[0] + a.r.e[7] * b.t[1] + a.r.e[8] * b.t[2] + a.t[2],
+    ] }
+}
+
+priv fn aff_inv(a: Aff) -> Aff {
+    let ri = m_inv(a.r)
+    let t = m_vec(ri, [-a.t[0], -a.t[1], -a.t[2]])
+    Aff { r: ri, t }
+}
+
+priv fn aff_point(a: Aff, p: [f32; 3]) -> [f32; 3] {
+    let v = m_vec(a.r, p)
+    [v[0] + a.t[0], v[1] + a.t[1], v[2] + a.t[2]]
+}
+
+priv fn aff_about(p: [f32; 3], axis: [f32; 3], angle: f32) -> Aff {
+    let r = m_rot_axis(axis, angle)
+    let rp = m_vec(r, p)
+    Aff { r, t: [p[0] - rp[0], p[1] - rp[1], p[2] - rp[2]] }
+}
+
+priv fn aff_about2(p: [f32; 3], axis_a: [f32; 3], a: f32, axis_b: [f32; 3], b: f32) -> Aff {
+    aff_compose(aff_about(p, axis_a, a), aff_about(p, axis_b, b))
+}
+
+priv fn aff_scale(x: f32, y: f32, z: f32) -> Aff {
+    Aff { r: M3 { e: [x, 0.0, 0.0, 0.0, y, 0.0, 0.0, 0.0, z] }, t: [0.0, 0.0, 0.0] }
+}
+
+priv fn aff_translate(x: f32, y: f32, z: f32) -> Aff {
+    Aff { r: m_identity(), t: [x, y, z] }
+}
+
+priv fn xf_points(xf: Aff, pos: Vec<f32>) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..(pos.len() / 3u64) {
+        let k = i * 3u64
+        let q = aff_point(xf, [pos[k], pos[k + 1u64], pos[k + 2u64]])
+        out.push(q[0])
+        out.push(q[1])
+        out.push(q[2])
+    }
+    out
+}
+
+priv fn bvec(x: f32, y: f32, z: f32) -> [f32; 3] { [x, -z, y] }
+priv fn hyaw0() -> f32 { 0.790 + 0.026 * std.f32.sin(0.7) }
+priv fn hpitch0() -> f32 { 0.148 + 0.024 * std.f32.sin(1.6) }
+priv fn hroll0() -> f32 { -8.0 * 3.14159265358979 / 180.0 }
+priv fn head_pivot_b() -> [f32; 3] { bvec(0.0, 1.091, 0.863) }
+priv fn neck_pivot_b() -> [f32; 3] { bvec(0.0, 0.76, 0.40) }
+priv fn h_eye_source_center(side: f32) -> [f32; 3] {
+    if side > 0.0 { [0.28509003, 1.13106496, 0.85168773] }
+    else { [0.03347230, 1.18595609, 1.12865476] }
+}
+
+priv fn h_eye_forward() -> [f32; 3] { [0.713983, -0.170518, 0.679082] }
+
+priv fn h_eye_repositioned_center(side: f32) -> [f32; 3] {
+    let source = h_eye_source_center(side)
+    let forward = h_eye_forward()
+    [
+        source[0] + forward[0] * 0.065,
+        source[1] + forward[1] * 0.065,
+        source[2] + forward[2] * 0.065,
+    ]
+}
+
+priv fn h_eye_focus() -> [f32; 3] {
+    let r = h_eye_source_center(1.0)
+    let l = h_eye_source_center(-1.0)
+    let f = h_eye_forward()
+    [
+        (r[0] + l[0]) * 0.5 + f[0] * 1.565,
+        (r[1] + l[1]) * 0.5 + f[1] * 1.565,
+        (r[2] + l[2]) * 0.5 + f[2] * 1.565,
+    ]
+}
+
+priv fn h_eye_rotate_vector(v: [f32; 3], side: f32) -> [f32; 3] {
+    let from: [f32; 3] = if side > 0.0 {
+        [0.98919253, -0.14654517, 0.00475959]
+    } else {
+        [0.98749060, -0.14770134, -0.05519627]
+    }
+    let center = h_eye_repositioned_center(side)
+    let focus = h_eye_focus()
+    let to_raw = [focus[0] - center[0], focus[1] - center[1], focus[2] - center[2]]
+    let to_len = std.f32.sqrt(to_raw[0] * to_raw[0] + to_raw[1] * to_raw[1] + to_raw[2] * to_raw[2])
+    let to = [to_raw[0] / to_len, to_raw[1] / to_len, to_raw[2] / to_len]
+    let cross = [
+        from[1] * to[2] - from[2] * to[1],
+        from[2] * to[0] - from[0] * to[2],
+        from[0] * to[1] - from[1] * to[0],
+    ]
+    let sin_angle = std.f32.sqrt(cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2])
+    let cos_angle = std.f32.clamp(from[0] * to[0] + from[1] * to[1] + from[2] * to[2], -1.0, 1.0)
+    if sin_angle < 1.0e-7 { return v }
+    let axis = [cross[0] / sin_angle, cross[1] / sin_angle, cross[2] / sin_angle]
+    m_vec(m_rot_axis(axis, std.f32.atan2(sin_angle, cos_angle)), v)
+}
+
+/// H operates in OBJ-rest/world coordinates. Convert its eye center back into
+/// HeadRigid local space before the existing H0 conjugation.
+priv fn eye_center_b(side: f32) -> [f32; 3] {
+    let c = h_eye_repositioned_center(side)
+    let world = bvec(c[0], c[1], c[2])
+    aff_point(aff_inv(head_aff0()), world)
+}
+
+/// Transform a V4 head-local axis by the same side-specific eye H rotation.
+priv fn eye_axis_b(side: f32, axis_b: [f32; 3]) -> [f32; 3] {
+    let h0 = head_aff0()
+    let world_b = m_vec(h0.r, axis_b)
+    let source_axis = [world_b[0], world_b[2], -world_b[1]]
+    let h_axis = h_eye_rotate_vector(source_axis, side)
+    let rotated_world_b = bvec(h_axis[0], h_axis[1], h_axis[2])
+    m_vec(m_inv(h0.r), rotated_world_b)
+}
+
+priv fn neck_aff0() -> Aff {
+    let ny = 0.018 * std.f32.sin(0.2)
+    let nx = 0.032 * std.f32.sin(-0.35)
+    aff_about2(neck_pivot_b(), [0.0, 0.0, 1.0], ny, [1.0, 0.0, 0.0], nx)
+}
+
+priv fn head_aff(yaw: f32, pitch: f32, roll: f32) -> Aff {
+    let rz = Aff { r: m_rot_axis([0.0, 0.0, 1.0], yaw), t: [0.0, 0.0, 0.0] }
+    let rx = Aff { r: m_rot_axis([1.0, 0.0, 0.0], pitch), t: [0.0, 0.0, 0.0] }
+    let ry = Aff { r: m_rot_axis([0.0, 1.0, 0.0], -roll), t: [0.0, 0.0, 0.0] }
+    let rot = aff_compose(rz, aff_compose(rx, aff_compose(ry, aff_scale(1.55, 0.986575, 1.55))))
+    let hp = head_pivot_b()
+    aff_compose(neck_aff0(), aff_compose(aff_translate(hp[0], hp[1], hp[2]), rot))
+}
+
+priv fn head_aff0() -> Aff { head_aff(hyaw0(), hpitch0(), hroll0()) }
+
+priv fn gaze0_aff(side: f32) -> Aff {
+    aff_about(eye_center_b(side), eye_axis_b(side, [0.0, 0.0, 1.0]), -0.027 * side)
+}
+
+priv fn gaze_state_aff(side: f32, near: f32, up: f32, down: f32) -> Aff {
+    let yaw = -0.18 * near + 0.12 * up - 0.11 * down - side * (0.027 + 0.042 * near)
+    let pitch = 0.105 * near - 0.16 * up + 0.18 * down
+    aff_about2(eye_center_b(side),
+        eye_axis_b(side, [0.0, 0.0, 1.0]), yaw,
+        eye_axis_b(side, [1.0, 0.0, 0.0]), pitch)
+}
+
+priv fn head_delta(yaw: f32, pitch: f32, roll: f32) -> Aff {
+    aff_compose(head_aff(yaw, pitch, roll), aff_inv(head_aff0()))
+}
+
+priv fn blink_extra(side: f32, angle: f32) -> Aff {
+    aff_compose(head_aff0(), aff_compose(
+        aff_about(eye_center_b(side), eye_axis_b(side, [1.0, 0.0, 0.0]), angle),
+        aff_inv(head_aff0())))
+}
+
+priv fn gaze_extra(side: f32, near: f32, up: f32, down: f32) -> Aff {
+    let h0 = head_aff0()
+    aff_compose(h0, aff_compose(gaze_state_aff(side, near, up, down),
+        aff_compose(aff_inv(gaze0_aff(side)), aff_inv(h0))))
+}
+
+priv const EYE_GROUPS: [str; 4] = ["eye_iris_r", "eye_iris_l", "pupil_r", "pupil_l"]
+priv const LID_GROUPS: [str; 1] = ["eyelids"]
+priv const HEAD_GROUPS: [str; 10] = [
+    "head", "jaw", "teeth_head", "teeth_jaw", "horns",
+    "eye_iris_r", "eye_iris_l", "pupil_r", "pupil_l", "eyelids",
+]
+
+priv fn ease(x: f32) -> f32 {
+    let u = std.f32.clamp(x, 0.0, 1.0)
+    u * u * (3.0 - 2.0 * u)
+}
+
+priv fn gesture(t: f32, start: f32, rise: f32, release: f32, fall: f32) -> f32 {
+    ease((t - start) / rise) * (1.0 - ease((t - release) / fall))
+}
+
+priv fn phase(t: f32) -> f32 {
+    let p = 6.28318530717959 * t / CYCLE
+    3.0 * p + 0.14 * std.f32.sin(p - 0.38)
+}
+
+/// Three softly phase-modulated chest breaths; inhale and release are unequal.
+priv fn breath(t: f32) -> f32 {
+    let q = phase(t)
+    std.f32.clamp(0.50 + 0.32 * std.f32.sin(q) + 0.05 * std.f32.sin(2.0 * q - 0.45), 0.12, 0.88)
+}
+
+/// Uneven focal holds: left/near, then up/right, then a brief return glance.
+priv fn eyes(t: f32) -> [f32; 2] {
+    let a = gesture(t, 0.92, 0.12, 1.78, 0.38)
+    let b = gesture(t, 4.35, 0.16, 5.96, 0.56)
+    let c = gesture(t, 9.35, 0.10, 9.86, 0.25)
+    [a, std.f32.clamp(b + c, 0.0, 1.0)]
+}
+
+/// Each neck section settles later than the eyes; roll never precedes yaw.
+priv fn gaze_neck(t: f32) -> [f32; 6] {
+    let a = gesture(t, 0.92, 0.12, 1.78, 0.38)
+    let b = gesture(t, 4.35, 0.16, 5.96, 0.56)
+    let c = gesture(t, 9.35, 0.10, 9.86, 0.25)
+    let yaw_a = gesture(t, 1.12, 0.42, 1.88, 0.62)
+    let yaw_b = gesture(t, 4.55, 0.54, 6.08, 0.78)
+    let yaw_c = gesture(t, 9.55, 0.34, 9.98, 0.46)
+    let base_a = gesture(t, 1.20, 0.50, 1.92, 0.68)
+    let base_b = gesture(t, 4.63, 0.62, 6.12, 0.84)
+    let base_c = gesture(t, 9.63, 0.42, 10.00, 0.50)
+    let mid_a = gesture(t, 1.32, 0.58, 1.98, 0.74)
+    let mid_b = gesture(t, 4.75, 0.68, 6.18, 0.90)
+    let mid_c = gesture(t, 9.75, 0.48, 10.04, 0.55)
+    let nape_a = gesture(t, 1.44, 0.64, 2.02, 0.80)
+    let nape_b = gesture(t, 4.87, 0.72, 6.24, 0.94)
+    let nape_c = gesture(t, 9.87, 0.52, 10.08, 0.60)
+    let pitch_a = gesture(t, 1.28, 0.58, 1.90, 0.76)
+    let pitch_b = gesture(t, 4.71, 0.66, 6.08, 0.88)
+    let pitch_c = gesture(t, 9.71, 0.44, 9.98, 0.54)
+    let roll_a = gesture(t, 1.34, 0.62, 2.02, 0.82)
+    let roll_b = gesture(t, 4.77, 0.70, 6.30, 0.94)
+    let roll_c = gesture(t, 9.77, 0.50, 10.10, 0.62)
+    let inhale_lag = 0.018 * std.f32.sin(phase(t - 0.22))
+    [
+        -0.16 * a + 0.11 * b + 0.07 * c,
+        -0.13 * yaw_a + 0.10 * yaw_b + 0.055 * yaw_c,
+        -0.09 * base_a + 0.075 * base_b + 0.040 * base_c,
+        -0.11 * mid_a + 0.085 * mid_b + 0.047 * mid_c,
+        -0.07 * nape_a + 0.055 * nape_b + 0.030 * nape_c,
+        0.035 * pitch_a - 0.055 * pitch_b + 0.018 * pitch_c + inhale_lag,
+    ]
+}
+
+priv fn head_roll(t: f32) -> f32 {
+    0.085 * gesture(t, 1.34, 0.62, 2.02, 0.82)
+        - 0.060 * gesture(t, 4.77, 0.70, 6.30, 0.94)
+        + 0.035 * gesture(t, 9.77, 0.50, 10.10, 0.62)
+        + 0.024 * std.f32.sin(phase(t - 0.22))
+}
+
+/// Slow carpal load is its own continuous cycle, not tied to gaze envelopes.
+priv fn carpal(t: f32) -> [f32; 2] {
+    let p = 6.28318530717959 * t / CYCLE
+    let shift = 0.15 * std.f32.sin(p - 0.82) + 0.025 * std.f32.sin(2.0 * p + 0.22)
+    [0.20 - shift, 0.20 + shift]
+}
+
+/// Bent elbows follow the carpal load; folded wing pleats trail by 0.32 s.
+priv fn elbows(t: f32) -> [f32; 2] {
+    let w = carpal(t)
+    [0.08 + 0.11 * w[0], 0.08 + 0.11 * w[1]]
+}
+
+priv fn wing_folds(t: f32) -> [f32; 2] {
+    carpal(t - 0.32)
+}
+
+/// Small tail counterbalance trails the carpal shift by 0.45 s.
+priv fn tail_counter(t: f32) -> f32 {
+    let p = 6.28318530717959 * (t - 0.45) / CYCLE
+    -0.12 * std.f32.sin(p - 0.82) - 0.020 * std.f32.sin(2.0 * p + 0.22)
+}
+
+priv fn blink(t: f32) -> f32 {
+    let a = gesture(t, 0.62, 0.075, 0.72, 0.17)
+    let b = gesture(t, 3.24, 0.085, 3.36, 0.19)
+    let c = gesture(t, 6.58, 0.080, 6.69, 0.18)
+    let d = gesture(t, 8.34, 0.090, 8.46, 0.20)
+    let e = gesture(t, 11.02, 0.080, 11.14, 0.18)
+    std.f32.clamp(a + b + c + d + e, 0.0, 1.0)
+}
+
+/// [breath, gaze, head yaw, neck base/mid/nape, pitch, roll, carpal L/R,
+/// elbow L/R, wing fold L/R, tail, blink]
+priv fn channels(t: f32) -> [f32; 16] {
+    let g = gaze_neck(t)
+    let w = carpal(t)
+    let e = elbows(t)
+    let f = wing_folds(t)
+    [
+        breath(t), g[0], g[1], g[2], g[3], g[4], g[5], head_roll(t),
+        w[0], w[1], e[0], e[1], f[0], f[1], tail_counter(t), blink(t),
+    ]
+}
+
+priv fn verify_seam() -> [f32; 2] needs { baku.Baku } fails { baku.BaError } {
+    let eps = 0.002f32
+    let a = channels(0.0)
+    let z = channels(CYCLE)
+    let before = channels(CYCLE - eps)
+    let after = channels(CYCLE + eps)
+    let neg = channels(-eps)
+    let inside = channels(eps)
+    let pose = 0.0f32
+    let c1 = 0.0f32
+    for i in 0..16u64 {
+        let pe = std.f32.abs(a[i] - z[i])
+        if pe > pose { pose = pe }
+        let d0 = std.f32.abs((inside[i] - a[i]) / eps - (a[i] - neg[i]) / eps)
+        let d1 = std.f32.abs((z[i] - before[i]) / eps - (after[i] - z[i]) / eps)
+        let de = std.f32.max(d0, d1)
+        if de > c1 { c1 = de }
+    }
+    if pose > 0.000001f32 || c1 > 0.001f32 {
+        baku.set_last_error("guard_v5 seam FAILED: pose=${pose} C1=${c1}")
+        fail baku.BaError { status: baku.BA_ENGINE }
+    }
+    [pose, c1]
+}
+
+/// Asset-free V5 timing check. No V4 OBJ, scene objects or render are used.
+priv fn verify_timing(frames: u32, fps: u32) needs { baku.Baku } fails { baku.BaError } {
+    if frames != 360u32 || fps != 30u32 {
+        baku.set_last_error("guard_v5 timing expects frames=360 fps=30")
+        fail baku.BaError { status: baku.BA_INVALID_ARGUMENT }
+    }
+    let seam = verify_seam()?
+    let eye_h = verify_h_eye_pivots()?
+    let early_eye = eyes(1.0)[0]
+    let early_neck = std.f32.abs(channel_weights(1.0)[1])
+    let delayed_neck = std.f32.abs(channel_weights(1.6)[1])
+    let blink_open = blink(0.30)
+    let blink_closed = blink(0.70)
+    let blink_reopen = blink(1.0)
+    let half_at_rest = 1.0 - std.f32.abs(2.0 * 0.0 - 1.0)
+    let close_at_rest = std.f32.max(0.0, 2.0 * 0.0 - 1.0)
+    let half_mid = 1.0 - std.f32.abs(2.0 * 0.5 - 1.0)
+    let close_mid = std.f32.max(0.0, 2.0 * 0.5 - 1.0)
+    let half_closed = 1.0 - std.f32.abs(2.0 * 1.0 - 1.0)
+    let close_closed = std.f32.max(0.0, 2.0 * 1.0 - 1.0)
+    if early_eye < 0.7 || early_neck > 0.01 || delayed_neck < 0.05
+        || blink_open > 0.01 || blink_closed < 0.8 || blink_reopen > 0.01
+        || half_at_rest != 0.0 || close_at_rest != 0.0
+        || half_mid != 1.0 || close_mid != 0.0
+        || half_closed != 0.0 || close_closed != 1.0 {
+        baku.set_last_error("guard_v5 gesture timing FAILED: eye=${early_eye} neck_early=${early_neck} neck_delayed=${delayed_neck} blink=${blink_open}/${blink_closed}/${blink_reopen}")
+        fail baku.BaError { status: baku.BA_ENGINE }
+    }
+    let samples: Vec<f32> = []
+    let low = 1.0f32
+    let high = 0.0f32
+    let active4 = 0u32
+    let max_weight: [f32; 5] = [0.0, 0.0, 0.0, 0.0, 0.0]
+    for f in 0..frames {
+        let t = f.to_f32() / fps.to_f32()
+        let c = channels(t)
+        let weights = channel_weights(t)
+        samples.push(c[0])
+        if c[0] < low { low = c[0] }
+        if c[0] > high { high = c[0] }
+        for i in 0..5u64 {
+            let a = std.f32.abs(weights[i])
+            if a > max_weight[i] { max_weight[i] = a }
+        }
+        let systems = 0u32
+        if c[0] > 0.015 { systems += 1u32 }
+        if std.f32.abs(c[1]) > 0.015 { systems += 1u32 }
+        if std.f32.abs(c[2]) > 0.015 || std.f32.abs(c[3]) > 0.015
+            || std.f32.abs(c[4]) > 0.015 || std.f32.abs(c[5]) > 0.015
+            || std.f32.abs(c[6]) > 0.015 || std.f32.abs(c[7]) > 0.015 {
+            systems += 1u32
+        }
+        if std.f32.abs(c[8]) > 0.015 || std.f32.abs(c[9]) > 0.015 { systems += 1u32 }
+        if std.f32.abs(c[10]) > 0.015 || std.f32.abs(c[11]) > 0.015 { systems += 1u32 }
+        if std.f32.abs(c[12]) > 0.015 || std.f32.abs(c[13]) > 0.015 { systems += 1u32 }
+        if std.f32.abs(c[14]) > 0.015 { systems += 1u32 }
+        if c[15] > 0.015 { systems += 1u32 }
+        if systems >= 4u32 { active4 += 1u32 }
+    }
+    let peaks = 0u32
+    for f in 0..frames {
+        let prev = if f == 0u32 { frames - 1u32 } else { f - 1u32 }
+        let next = if f + 1u32 == frames { 0u32 } else { f + 1u32 }
+        if samples[f] > samples[prev] && samples[f] >= samples[next] { peaks += 1u32 }
+    }
+    if peaks != 3u32 || high - low < 0.55 || active4 == 0u32 {
+        baku.set_last_error("guard_v5 timing FAILED: peaks=${peaks} breath_range=${low}..${high} active4=${active4}")
+        fail baku.BaError { status: baku.BA_ENGINE }
+    }
+    let active4_pct = 100.0 * active4.to_f32() / frames.to_f32()
+    let _ = dbg("guard_v5 timing OK: frames=${frames} fps=${fps} cycle=12.0 breaths=${peaks} breath_range=${low}..${high} channel_abs_peaks=breath:${max_weight[0]} neck:${max_weight[1]} load:${max_weight[2]} settle:${max_weight[3]} tail:${max_weight[4]} active4=${active4}/${frames} (${active4_pct}%) H_eye_pivot_shift=${eye_h[0]}/${eye_h[1]}m eye_to_head=200ms neck_lag=verified blink=open/closed/reopen verified carpal_to_wing=320ms carpal_to_tail=450ms seam_pose=${seam[0]} seam_C1=${seam[1]}")
+}
+
+/// Probe Baku's actual evaluated shape-key path, not only the f32 setter.
+/// One vertex moves +0.3 m in the target, so weights -0.5/0/1 must produce
+/// -0.15/0/+0.3 m on that vertex if signed weights are honored.
+priv fn verify_signed_weights(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    let tri = s.mesh("V5 Signed Weight Probe",
+        [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        [0u32, 1u32, 2u32])?
+    let key = tri.shape_key("SignedProbe",
+        [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.3])?
+    let _ = key.key(1u32, -0.5)?
+    let _ = key.key(2u32, 0.0)?
+    let _ = key.key(3u32, 1.0)?
+    let _ = tri.interp(4u32, baku.Interp.Linear)?
+    let native_z: [f32; 3] = [0.0, 0.0, 0.0]
+    for i in 0..3u64 {
+        s.frame((i + 1u64).to_u32())?
+        let evaluated = tri.read_evaluated_mesh()?.positions
+        if evaluated.len() != 9u64 {
+            baku.set_last_error("guard_v5 signed-weight probe: evaluated triangle topology changed")
+            fail baku.BaError { status: baku.BA_ENGINE }
+        }
+        native_z[i] = evaluated[8]
+    }
+    let negative_supported = std.f32.abs(native_z[0] + 0.15) < 0.00001
+    if !negative_supported {
+        // Blender clamps the native key's value range at zero. Build the
+        // opposite direction in memory: rest - (target - rest) = 2*rest-target.
+        let _ = tri.shape_key("SignedProbeNegative",
+            [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, -0.3])?
+        let _ = tri.key_shape_key_named("SignedProbe", 1u32, 0.0)?
+        let _ = tri.key_shape_key_named("SignedProbeNegative", 1u32, 0.5)?
+        let _ = tri.key_shape_key_named("SignedProbeNegative", 2u32, 0.0)?
+        let _ = tri.key_shape_key_named("SignedProbeNegative", 3u32, 0.0)?
+        for i in 0..3u64 {
+            s.frame((i + 1u64).to_u32())?
+            let evaluated = tri.read_evaluated_mesh()?.positions
+            let expected = if i == 0u64 { -0.15 } else if i == 1u64 { 0.0 } else { 0.30 }
+            if evaluated.len() != 9u64 || std.f32.abs(evaluated[8] - expected) > 0.00001 {
+                baku.set_last_error("guard_v5 inverse-target probe FAILED at frame ${i + 1u64}")
+                fail baku.BaError { status: baku.BA_ENGINE }
+            }
+        }
+        let _ = dbg("guard_v5 signed-weight probe: native negative clamped (z=${native_z[0]}); in-memory inverse target OK at effective weights -0.5/0/1")
+    } else {
+        let _ = dbg("guard_v5 signed-weight probe OK: one shape key, evaluated z at -0.5/0/1 = ${native_z[0]}/${native_z[1]}/${native_z[2]} m")
+    }
+}
+
+priv fn same_u32(a: Vec<u32>, b: Vec<u32>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+priv fn max_delta(a: Vec<f32>, b: Vec<f32>) -> f32 {
+    if a.len() != b.len() { return 1000000.0 }
+    let m = 0.0f32
+    for i in 0..a.len() {
+        let d = std.f32.abs(a[i] - b[i])
+        if d > m { m = d }
+    }
+    m
+}
+
+priv fn vec3_distance(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let x = a[0] - b[0]
+    let y = a[1] - b[1]
+    let z = a[2] - b[2]
+    std.f32.sqrt(x * x + y * y + z * z)
+}
+
+priv fn verify_h_eye_pivots() -> [f32; 2] needs { baku.Baku } fails { baku.BaError } {
+    let old_r = bvec(0.122, 0.062, 0.194)
+    let old_l = bvec(-0.122, 0.062, 0.194)
+    let right_shift = vec3_distance(eye_center_b(1.0), old_r)
+    let left_shift = vec3_distance(eye_center_b(-1.0), old_l)
+    let right_axis = eye_axis_b(1.0, [1.0, 0.0, 0.0])
+    let left_axis = eye_axis_b(-1.0, [1.0, 0.0, 0.0])
+    let right_axis_delta = vec3_distance(right_axis, [1.0, 0.0, 0.0])
+    let left_axis_delta = vec3_distance(left_axis, [1.0, 0.0, 0.0])
+    if right_shift < 0.064 || right_shift > 0.068 || left_shift < 0.064 || left_shift > 0.068
+        || right_axis_delta < 0.20 || left_axis_delta < 0.20 {
+        baku.set_last_error("guard_v5 H eye pivots FAILED: shifts=${right_shift}/${left_shift} axis_delta=${right_axis_delta}/${left_axis_delta}")
+        fail baku.BaError { status: baku.BA_ENGINE }
+    }
+    [right_shift, left_shift]
+}
+
+priv fn bounds_center(b: baku.Bounds) -> [f32; 3] {
+    [
+        (b.min[0] + b.max[0]) * 0.5,
+        (b.min[1] + b.max[1]) * 0.5,
+        (b.min[2] + b.max[2]) * 0.5,
+    ]
+}
+
+priv fn bounds_delta(a: baku.Bounds, b: baku.Bounds) -> f32 {
+    std.f32.max(vec3_distance(a.min, b.min), vec3_distance(a.max, b.max))
+}
+
+priv fn require_object(s: baku.Scene, name: str) -> baku.Obj needs { baku.Baku } fails { baku.BaError } {
+    let maybe = s.find_object(name)?
+    match maybe {
+        .Some(o) => o,
+        .None => {
+            baku.set_last_error("guard_v5 face validation missing ${name}")
+            fail baku.BaError { status: baku.BA_ENGINE }
+        },
+    }
+}
+
+/// Check animated transforms plus the evaluated V5 neck mesh at open, closed,
+/// reopened and gaze-follow samples. The V5 target remains the only neck
+/// translation; these are the separate V4-style rigid rotations.
+priv fn verify_face_follow(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    let head = require_object(s, "head")?
+    let pupil = require_object(s, "pupil_l")?
+    let lids = require_object(s, "eyelids")?
+    let nape = require_object(s, "neck_plates")?
+    let open_frame = 10u32
+    let closed_frame = 22u32
+    let reopen_frame = 31u32
+    let gaze_frame = 49u32
+
+    s.frame(open_frame)?
+    let head_open = bounds_center(head.bounds_evaluated()?)
+    let pupil_open = bounds_center(pupil.bounds_evaluated()?)
+    let lids_open = lids.bounds_evaluated()?
+    let nape_open = nape.read_evaluated_mesh()?.positions
+
+    s.frame(closed_frame)?
+    let lids_closed = lids.bounds_evaluated()?
+
+    s.frame(reopen_frame)?
+    let lids_reopened = lids.bounds_evaluated()?
+
+    s.frame(gaze_frame)?
+    let head_gaze = bounds_center(head.bounds_evaluated()?)
+    let pupil_gaze = bounds_center(pupil.bounds_evaluated()?)
+    let nape_gaze = nape.read_evaluated_mesh()?.positions
+
+    let pupil_rel_change = vec3_distance(
+        [pupil_gaze[0] - pupil_open[0], pupil_gaze[1] - pupil_open[1], pupil_gaze[2] - pupil_open[2]],
+        [head_gaze[0] - head_open[0], head_gaze[1] - head_open[1], head_gaze[2] - head_open[2]])
+    let close_delta = bounds_delta(lids_open, lids_closed)
+    let reopen_delta = bounds_delta(lids_closed, lids_reopened)
+    let nape_delta = max_delta(nape_open, nape_gaze)
+    if pupil_rel_change < 0.01 || close_delta < 0.10 || reopen_delta < 0.10 || nape_delta < 0.0001 {
+        baku.set_last_error("guard_v5 face-follow FAILED: pupil_relative=${pupil_rel_change} lid_close=${close_delta} lid_reopen=${reopen_delta} nape_eval=${nape_delta}")
+        fail baku.BaError { status: baku.BA_ENGINE }
+    }
+    let _ = dbg("guard_v5 evaluated face-follow OK: pupil_relative=${pupil_rel_change} lid_close=${close_delta} lid_reopen=${reopen_delta} delayed_nape_delta=${nape_delta} frames=${open_frame}/${closed_frame}/${reopen_frame}/${gaze_frame}")
+}
+
+priv fn verify_face_cycle(s: baku.Scene, frames: u32) needs { baku.Baku } fails { baku.BaError } {
+    let names: [str; 5] = ["head", "pupil_l", "eyelids", "neck_plates", "wing_r_bones"]
+    let worst_bounds = 0.0f32
+    for name in names {
+        let o = require_object(s, name)?
+        s.frame(1u32)?
+        let bounds_start = o.bounds_evaluated()?
+        s.frame(frames + 1u32)?
+        let bounds_end = o.bounds_evaluated()?
+        let delta = bounds_delta(bounds_start, bounds_end)
+        if delta > worst_bounds { worst_bounds = delta }
+        if delta > 0.00001 {
+            baku.set_last_error("guard_v5 evaluated transform cycle closure FAILED on ${name}: bounds_delta=${delta}")
+            fail baku.BaError { status: baku.BA_ENGINE }
+        }
+    }
+    let _ = dbg("guard_v5 evaluated face/body transform cycle closure OK: frame=1 vs frame=${frames + 1u32} max_bounds_delta=${worst_bounds}")
+}
+
+priv fn base_ids(base: Vec<baku.Obj>) -> Vec<u32> {
+    let ids: Vec<u32> = []
+    for o in base { ids.push(o.id) }
+    ids
+}
+
+priv fn remove_imported_targets(s: baku.Scene, ids: Vec<u32>) needs { baku.Baku } fails { baku.BaError } {
+    let extras: Vec<baku.Obj> = []
+    for o in s.scene_objects()? {
+        let keep = false
+        for id in ids { if o.id == id { keep = true } }
+        if !keep { extras.push(o) }
+    }
+    for o in extras { s.object_remove(o)? }
+}
+
+priv fn append_missing(path: str, mut missing: str) needs { std.sys.Fs } {
+    let found = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if !found { missing.push("\n  ${path}") }
+}
+
+/// Import one body or parts target, verify it against the matching base
+/// objects, and add independent positive + in-memory inverse keys.
+priv fn add_channel_target(s: baku.Scene, base: Vec<baku.Obj>, path: str, key_name: str, body_file: bool, max_delta_m: f32) -> u64 needs { baku.Baku } fails { baku.BaError } {
+    let ids = base_ids(base)
+    let _ = s.import_asset(path)?
+    let added = 0u64
+    let matched = 0u64
+    for o in base {
+        let name = o.name()?
+        let is_body = name == "body"
+        if is_body != body_file { continue }
+        let maybe = s.find_object("${name}.001")?
+        let target = match maybe {
+            .None => {
+                baku.set_last_error("guard_v5 target ${path} missing matching object ${name}")
+                fail baku.BaError { status: baku.BA_ENGINE }
+            }
+            .Some(t) => t,
+        }
+        matched += 1u64
+        let a = o.read_mesh()?
+        let b = target.read_mesh()?
+        let same_counts = a.info.points == b.info.points
+            && a.info.faces == b.info.faces
+            && a.info.corners == b.info.corners
+            && a.info.triangles == b.info.triangles
+        if !same_counts || !same_u32(a.face_offsets, b.face_offsets)
+            || !same_u32(a.corner_points, b.corner_points)
+            || !same_u32(a.triangles, b.triangles) {
+            baku.set_last_error("guard_v5 topology/order mismatch for ${name} in ${path}")
+            fail baku.BaError { status: baku.BA_ENGINE }
+        }
+        let d = max_delta(a.positions, b.positions)
+        if d > max_delta_m {
+            baku.set_last_error("guard_v5 target displacement ${d} m exceeds max_delta=${max_delta_m} for ${name} in ${path}")
+            fail baku.BaError { status: baku.BA_ENGINE }
+        }
+        if d > 0.0000001 {
+            let inverse: Vec<f32> = []
+            for i in 0..a.positions.len() {
+                inverse.push(2.0 * a.positions[i] - b.positions[i])
+            }
+            let _ = o.shape_key(key_name, b.positions)?
+            let _ = o.shape_key("${key_name}Negative", inverse.view_of())?
+            added += 1u64
+        }
+    }
+    remove_imported_targets(s, ids)?
+    if matched == 0u64 {
+        baku.set_last_error("guard_v5 target ${path} matched no expected base object for ${key_name}")
+        fail baku.BaError { status: baku.BA_ENGINE }
+    }
+    added
+}
+
+priv fn channel_weights(t: f32) -> [f32; 5] {
+    let g = gaze_neck(t)
+    let w = carpal(t)
+    let load = std.f32.clamp((w[1] - w[0]) / 0.35, -1.0, 1.0)
+    let p = 6.28318530717959 * t / CYCLE
+    let settle = 0.12 * std.f32.sin(p - 0.66) + 0.025 * std.f32.sin(2.0 * p + 0.18)
+    let tail = std.f32.clamp(tail_counter(t) / 0.14, -1.0, 1.0)
+    // The neck follows the delayed base/mid/nape response, not the instant eye cue.
+    let neck_follow = 0.42 * g[2] + 0.33 * g[3] + 0.20 * g[4] + 0.05 * g[5]
+    [
+        std.f32.clamp(breath(t), -1.0, 1.0),
+        std.f32.clamp(neck_follow / 0.11, -1.0, 1.0),
+        load,
+        std.f32.clamp(settle, -1.0, 1.0),
+        tail,
+    ]
+}
+
+priv fn set_signed_weight(o: baku.Obj, name: str, weight: f32) needs { baku.Baku } fails { baku.BaError } {
+    let keys = o.shape_keys()?
+    let pos = std.f32.max(weight, 0.0)
+    let neg = std.f32.max(-weight, 0.0)
+    if keys.contains(name) { let _ = o.set_shape_key(name, pos)? }
+    if keys.contains("${name}Negative") { let _ = o.set_shape_key("${name}Negative", neg)? }
+}
+
+priv fn key_signed_weight(o: baku.Obj, name: str, frame: u32, weight: f32) needs { baku.Baku } fails { baku.BaError } {
+    let keys = o.shape_keys()?
+    let pos = std.f32.max(weight, 0.0)
+    let neg = std.f32.max(-weight, 0.0)
+    if keys.contains(name) { let _ = o.key_shape_key_named(name, frame, pos)? }
+    if keys.contains("${name}Negative") { let _ = o.key_shape_key_named("${name}Negative", frame, neg)? }
+}
+
+priv fn set_all_weights(base: Vec<baku.Obj>, weights: [f32; 5]) needs { baku.Baku } fails { baku.BaError } {
+    let names: [str; 5] = ["V5Breath", "V5Neck", "V5Load", "V5Settle", "V5Tail"]
+    for o in base {
+        for i in 0..5u64 { set_signed_weight(o, names[i], weights[i])? }
+    }
+}
+
+priv fn key_all_weights(base: Vec<baku.Obj>, frame: u32, weights: [f32; 5]) needs { baku.Baku } fails { baku.BaError } {
+    let names: [str; 5] = ["V5Breath", "V5Neck", "V5Load", "V5Settle", "V5Tail"]
+    for o in base {
+        for i in 0..5u64 { key_signed_weight(o, names[i], frame, weights[i])? }
+    }
+}
+
+priv fn set_affine(o: baku.Obj, a: Aff) needs { baku.Baku } fails { baku.BaError } {
+    let e = m_euler_xyz(a.r)
+    let _ = o.at(a.t[0], a.t[1], a.t[2])?
+    let _ = o.rot(e[0], e[1], e[2])?
+}
+
+priv fn key_affine(o: baku.Obj, frame: u32, a: Aff) needs { baku.Baku } fails { baku.BaError } {
+    let e = m_euler_xyz(a.r)
+    let _ = o.key_loc(frame, a.t[0], a.t[1], a.t[2])?
+    let _ = o.key_rot(frame, e[0], e[1], e[2])?
+}
+
+priv fn set_named_weight(s: baku.Scene, names: [str], key_name: str, weight: f32) needs { baku.Baku } fails { baku.BaError } {
+    for name in names {
+        let maybe = s.find_object(name)?
+        match maybe {
+            .None => (),
+            .Some(o) => {
+                let keys = o.shape_keys()?
+                if keys.contains(key_name) { let _ = o.set_shape_key(key_name, weight)? }
+            },
+        }
+    }
+}
+
+priv fn key_named_weight(s: baku.Scene, names: [str], key_name: str, frame: u32, weight: f32) needs { baku.Baku } fails { baku.BaError } {
+    for name in names {
+        let maybe = s.find_object(name)?
+        match maybe {
+            .None => (),
+            .Some(o) => {
+                let keys = o.shape_keys()?
+                if keys.contains(key_name) { let _ = o.key_shape_key_named(key_name, frame, weight)? }
+            },
+        }
+    }
+}
+
+/// Recreate V4's facial targets once from its exact pivot transforms.
+priv fn add_face_xf(s: baku.Scene, names: [str], key_name: str, xf: Aff) -> u64 needs { baku.Baku } fails { baku.BaError } {
+    let added = 0u64
+    for name in names {
+        let maybe = s.find_object(name)?
+        match maybe {
+            .None => (),
+            .Some(o) => {
+                let mesh = o.read_mesh()?
+                let positions = xf_points(xf, mesh.positions)
+                let _ = o.shape_key(key_name, positions)?
+                added += 1u64
+            },
+        }
+    }
+    added
+}
+
+/// Build one blink shape key per actual H-transformed eye pivot; the OBJ has a
+/// single combined eyelid mesh, so vertices are assigned to their nearest rest
+/// globe and only that side is transformed.
+priv fn add_face_blink_key(s: baku.Scene, side: f32, key_name: str) -> u64 needs { baku.Baku } fails { baku.BaError } {
+    let maybe = s.find_object("eyelids")?
+    let lids = match maybe {
+        .Some(o) => o,
+        .None => {
+            baku.set_last_error("guard_v5 facial target creation missing eyelids")
+            fail baku.BaError { status: baku.BA_ENGINE }
+        },
+    }
+    let mesh = lids.read_mesh()?
+    let target: Vec<f32> = []
+    let transform = blink_extra(side, 1.72)
+    let center_r = eye_center_b(1.0)
+    let center_l = eye_center_b(-1.0)
+    for i in 0..(mesh.positions.len() / 3u64) {
+        let k = i * 3u64
+        let p: [f32; 3] = [mesh.positions[k], mesh.positions[k + 1u64], mesh.positions[k + 2u64]]
+        let drx = p[0] - center_r[0]
+        let dry = p[1] - center_r[1]
+        let drz = p[2] - center_r[2]
+        let dlx = p[0] - center_l[0]
+        let dly = p[1] - center_l[1]
+        let dlz = p[2] - center_l[2]
+        let d_r = drx * drx + dry * dry + drz * drz
+        let d_l = dlx * dlx + dly * dly + dlz * dlz
+        let belongs = if side > 0.0 { d_r <= d_l } else { d_l < d_r }
+        let q = if belongs { aff_point(transform, p) } else { p }
+        target.push(q[0])
+        target.push(q[1])
+        target.push(q[2])
+    }
+    let _ = lids.shape_key(key_name, target.view_of())?
+    1u64
+}
+
+priv fn add_external_blink_key(s: baku.Scene, base: Vec<baku.Obj>, path: str, key_name: str) needs { baku.Baku } fails { baku.BaError } {
+    let ids = base_ids(base)
+    let _ = s.import_asset(path)?
+    let matched = 0u64
+    let lid_delta = 0.0f32
+    for o in base {
+        let name = o.name()?
+        if name == "body" { continue }
+        let maybe = s.find_object("${name}.001")?
+        let target = match maybe {
+            .Some(t) => t,
+            .None => {
+                baku.set_last_error("guard_v5 blink target ${path} missing matching piece ${name}")
+                fail baku.BaError { status: baku.BA_ENGINE }
+            },
+        }
+        let rest_mesh = o.read_mesh()?
+        let target_mesh = target.read_mesh()?
+        let same_counts = rest_mesh.info.points == target_mesh.info.points
+            && rest_mesh.info.faces == target_mesh.info.faces
+            && rest_mesh.info.corners == target_mesh.info.corners
+            && rest_mesh.info.triangles == target_mesh.info.triangles
+        if !same_counts || !same_u32(rest_mesh.face_offsets, target_mesh.face_offsets)
+            || !same_u32(rest_mesh.corner_points, target_mesh.corner_points)
+            || !same_u32(rest_mesh.triangles, target_mesh.triangles) {
+            baku.set_last_error("guard_v5 blink target topology/order mismatch for ${name}")
+            fail baku.BaError { status: baku.BA_ENGINE }
+        }
+        let delta = max_delta(rest_mesh.positions, target_mesh.positions)
+        if name == "eyelids" {
+            lid_delta = delta
+            if delta < 0.000001 {
+                baku.set_last_error("guard_v5 blink target eyelids have no closing delta")
+                fail baku.BaError { status: baku.BA_ENGINE }
+            }
+            let _ = o.shape_key(key_name, target_mesh.positions.view_of())?
+        } else if delta > 0.000001 {
+            baku.set_last_error("guard_v5 blink target may change only eyelids; ${name} delta=${delta}")
+            fail baku.BaError { status: baku.BA_ENGINE }
+        }
+        matched += 1u64
+    }
+    remove_imported_targets(s, ids)?
+    if matched != 32u64 {
+        baku.set_last_error("guard_v5 blink target must match all 32 pieces; matched=${matched}")
+        fail baku.BaError { status: baku.BA_ENGINE }
+    }
+    if lid_delta > 0.5 {
+        baku.set_last_error("guard_v5 blink target eyelid delta is implausibly large: ${lid_delta} m")
+        fail baku.BaError { status: baku.BA_ENGINE }
+    }
+    set_named_weight(s, LID_GROUPS, key_name, 0.0)?
+    let _ = dbg("guard_v5 external blink target validated: key=${key_name} pieces=${matched} eyelids_delta=${lid_delta} m")
+}
+
+priv fn add_face_keys(s: baku.Scene, base: Vec<baku.Obj>, blink_target: str, blink_half: str) -> bool needs { baku.Baku } fails { baku.BaError } {
+    let external_blink = !blink_target.is_empty()
+    if external_blink {
+        add_external_blink_key(s, base, blink_target, "V5BlinkExternal")?
+        if !blink_half.is_empty() {
+            add_external_blink_key(s, base, blink_half, "V5BlinkHalf")?
+        }
+    } else {
+        let blink_r = add_face_blink_key(s, 1.0, "V5BlinkR")?
+        let blink_l = add_face_blink_key(s, -1.0, "V5BlinkL")?
+        if blink_r != 1u64 || blink_l != 1u64 {
+            baku.set_last_error("guard_v5 procedural blink target creation FAILED: ${blink_r}/${blink_l}")
+            fail baku.BaError { status: baku.BA_ENGINE }
+        }
+        set_named_weight(s, LID_GROUPS, "V5BlinkR", 0.0)?
+        set_named_weight(s, LID_GROUPS, "V5BlinkL", 0.0)?
+    }
+    let near_r = add_face_xf(s, ["eye_iris_r", "pupil_r"], "V5GazeNear", gaze_extra(1.0, 1.0, 0.0, 0.0))?
+    let near_l = add_face_xf(s, ["eye_iris_l", "pupil_l"], "V5GazeNear", gaze_extra(-1.0, 1.0, 0.0, 0.0))?
+    let up_r = add_face_xf(s, ["eye_iris_r", "pupil_r"], "V5GazeUp", gaze_extra(1.0, 0.0, 1.0, 0.0))?
+    let up_l = add_face_xf(s, ["eye_iris_l", "pupil_l"], "V5GazeUp", gaze_extra(-1.0, 0.0, 1.0, 0.0))?
+    if near_r != 2u64 || near_l != 2u64 || up_r != 2u64 || up_l != 2u64 {
+        baku.set_last_error("guard_v5 gaze target creation FAILED: ${near_r}/${near_l}/${up_r}/${up_l}")
+        fail baku.BaError { status: baku.BA_ENGINE }
+    }
+    set_named_weight(s, EYE_GROUPS, "V5GazeNear", 0.0)?
+    set_named_weight(s, EYE_GROUPS, "V5GazeUp", 0.0)?
+    external_blink
+}
+
+priv fn head_pose_aff(t: f32) -> Aff {
+    let g = gaze_neck(t)
+    head_delta(hyaw0() + g[1], hpitch0() + g[5], hroll0() + head_roll(t))
+}
+
+/// Install the V4 head-family pivot rotation without repeating V5's single
+/// neck translation. Eye gaze and blink are local corrections layered after it.
+priv fn key_face_pose(s: baku.Scene, frame: u32, t: f32, external_blink: bool, external_half: bool) needs { baku.Baku } fails { baku.BaError } {
+    let h = head_pose_aff(t)
+    let g = eyes(t)
+    for nm in HEAD_GROUPS {
+        let maybe = s.find_object(nm)?
+        match maybe {
+            .None => (),
+            .Some(o) => {
+                key_affine(o, frame, h)?
+            },
+        }
+    }
+    key_named_weight(s, EYE_GROUPS, "V5GazeNear", frame, g[0])?
+    key_named_weight(s, EYE_GROUPS, "V5GazeUp", frame, g[1])?
+    if external_blink {
+        if external_half {
+            let b = blink(t)
+            key_named_weight(s, LID_GROUPS, "V5BlinkHalf", frame, 1.0 - std.f32.abs(2.0 * b - 1.0))?
+            key_named_weight(s, LID_GROUPS, "V5BlinkExternal", frame, std.f32.max(0.0, 2.0 * b - 1.0))?
+        } else {
+            // Legacy blink_target remains a single close target weighted by b.
+            key_named_weight(s, LID_GROUPS, "V5BlinkExternal", frame, blink(t))?
+        }
+    } else {
+        key_named_weight(s, LID_GROUPS, "V5BlinkR", frame, blink(t))?
+        key_named_weight(s, LID_GROUPS, "V5BlinkL", frame, blink(t))?
+    }
+}
+
+priv fn add_v5_targets(s: baku.Scene, base: Vec<baku.Obj>, body_paths: [str; 5], parts_paths: [str; 5], max_delta_m: f32) -> [u64; 10] needs { baku.Baku } fails { baku.BaError } {
+    let names: [str; 5] = ["V5Breath", "V5Neck", "V5Load", "V5Settle", "V5Tail"]
+    let counts: [u64; 10] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    for i in 0..5u64 {
+        counts[i * 2u64] = add_channel_target(s, base, body_paths[i], names[i], true, max_delta_m)?
+        counts[i * 2u64 + 1u64] = add_channel_target(s, base, parts_paths[i], names[i], false, max_delta_m)?
+    }
+    counts
+}
+
+priv fn verify_contact(o: baku.Obj, frame: u32) -> f32 needs { baku.Baku } fails { baku.BaError } {
+    let base = o.read_mesh()?.positions
+    let evaluated = o.read_evaluated_mesh()?.positions
+    if base.len() != evaluated.len() || base.is_empty() {
+        baku.set_last_error("guard_v5 contact check topology mismatch on ${o.name()?} at frame ${frame}")
+        fail baku.BaError { status: baku.BA_ENGINE }
+    }
+    let min_base = 1000000.0f32
+    let min_eval = 1000000.0f32
+    for i in 0..(base.len() / 3u64) {
+        let k = i * 3u64 + 2u64
+        if base[k] < min_base { min_base = base[k] }
+        if evaluated[k] < min_eval { min_eval = evaluated[k] }
+    }
+    let floor_delta = min_eval - min_base
+    if floor_delta < -0.008 || floor_delta > 0.025 {
+        baku.set_last_error("guard_v5 planted-contact envelope FAILED on ${o.name()?} frame=${frame}: min_z_delta=${floor_delta} m")
+        fail baku.BaError { status: baku.BA_ENGINE }
+    }
+    floor_delta
+}
+
+priv fn verify_evaluated_scene(s: baku.Scene, base: Vec<baku.Obj>, fps: u32) needs { baku.Baku } fails { baku.BaError } {
+    let body_opt = s.find_object("body")?
+    let body = match body_opt {
+        .None => {
+            baku.set_last_error("guard_v5 evaluated validation: body missing")
+            fail baku.BaError { status: baku.BA_ENGINE }
+        }
+        .Some(o) => o,
+    }
+    let eye_names: [str; 4] = ["eye_iris_r", "eye_iris_l", "pupil_r", "pupil_l"]
+    let support_names: [str; 2] = ["leg_claws_r", "leg_claws_l"]
+    let rest_body = body.read_mesh()?.positions
+    let frames: [u32; 4] = [49u32, 145u32, 289u32, 360u32]
+    for frame in frames {
+        s.frame(frame)?
+        let t = (frame - 1u32).to_f32() / fps.to_f32()
+        let weights = channel_weights(t)
+        set_all_weights(base, weights)?
+        let body_eval = body.read_evaluated_mesh()?.positions
+        let body_delta = max_delta(rest_body, body_eval)
+        if body_delta < 0.0001 {
+            baku.set_last_error("guard_v5 evaluated body did not move at frame ${frame}")
+            fail baku.BaError { status: baku.BA_ENGINE }
+        }
+        let eye_delta = 0.0f32
+        let eye_count = 0u32
+        for name in eye_names {
+            let maybe = s.find_object(name)?
+            match maybe {
+                .None => (),
+                .Some(o) => {
+                    let rest = o.read_mesh()?.positions
+                    let ev = o.read_evaluated_mesh()?.positions
+                    let d = max_delta(rest, ev)
+                    if d > eye_delta { eye_delta = d }
+                    eye_count += 1u32
+                }
+            }
+        }
+        if eye_count < 2u32 || (std.f32.abs(weights[1]) > 0.05 && eye_delta < 0.0001) {
+            baku.set_last_error("guard_v5 evaluated eye/head-follow validation FAILED at frame ${frame}: found=${eye_count} delta=${eye_delta} neck=${weights[1]}")
+            fail baku.BaError { status: baku.BA_ENGINE }
+        }
+        let contacts = 0u32
+        let max_contact_delta = 0.0f32
+        for name in support_names {
+            let maybe = s.find_object(name)?
+            match maybe {
+                .None => (),
+                .Some(o) => {
+                    let d = verify_contact(o, frame)?
+                    if std.f32.abs(d) > max_contact_delta { max_contact_delta = std.f32.abs(d) }
+                    contacts += 1u32
+                }
+            }
+        }
+        if contacts < 2u32 {
+            baku.set_last_error("guard_v5 contact validation requires both leg_claws_r and leg_claws_l; found=${contacts}")
+            fail baku.BaError { status: baku.BA_ENGINE }
+        }
+        let _ = dbg("guard_v5 evaluated frame=${frame} t=${t}s weights=breath:${weights[0]} neck:${weights[1]} load:${weights[2]} settle:${weights[3]} tail:${weights[4]} body_delta=${body_delta} eye_delta=${eye_delta} contact_min_z_delta=${max_contact_delta}")
+    }
+}
+
+priv fn nearest_vertex_pair(a: Vec<f32>, b: Vec<f32>) -> [u64; 2] {
+    let best = std.f32.MAX
+    let ai = 0u64
+    let bi = 0u64
+    for i in 0..(a.len() / 3u64) {
+        for j in 0..(b.len() / 3u64) {
+            let ka = i * 3u64
+            let kb = j * 3u64
+            let dx = a[ka] - b[kb]
+            let dy = a[ka + 1u64] - b[kb + 1u64]
+            let dz = a[ka + 2u64] - b[kb + 2u64]
+            let d2 = dx * dx + dy * dy + dz * dz
+            if d2 < best { best = d2; ai = i; bi = j }
+        }
+    }
+    [ai, bi]
+}
+
+/// The contract says load travels through elbows, not wrists/carpal or claws.
+/// Check the nearest bone/claw seam vertex on each side plus the whole claw mesh.
+priv fn verify_carpal_load_isolation(s: baku.Scene, fps: u32) needs { baku.Baku } fails { baku.BaError } {
+    let t = 144.0 / fps.to_f32()
+    let load = channel_weights(t)[2]
+    if std.f32.abs(load) < 0.1 {
+        baku.set_last_error("guard_v5 carpal probe selected a frame with negligible load")
+        fail baku.BaError { status: baku.BA_ENGINE }
+    }
+    let pairs: [[str; 2]; 2] = [
+        ["wing_r_bones", "wing_r_claws"],
+        ["wing_l_bones", "wing_l_claws"],
+    ]
+    let max_carpal_delta = 0.0f32
+    let max_claw_delta = 0.0f32
+    s.frame(145u32)?
+    for pair in pairs {
+        let bones_opt = s.find_object(pair[0])?
+        let claws_opt = s.find_object(pair[1])?
+        let bones = match bones_opt {
+            .Some(o) => o,
+            .None => {
+                baku.set_last_error("guard_v5 carpal load probe missing ${pair[0]}")
+                fail baku.BaError { status: baku.BA_ENGINE }
+            },
+        }
+        let claws = match claws_opt {
+            .Some(o) => o,
+            .None => {
+                baku.set_last_error("guard_v5 carpal load probe missing ${pair[1]}")
+                fail baku.BaError { status: baku.BA_ENGINE }
+            },
+        }
+        let bone_rest = bones.read_mesh()?.positions
+        let claw_rest = claws.read_mesh()?.positions
+        let seam = nearest_vertex_pair(bone_rest, claw_rest)
+        set_all_weights(s.scene_objects()?, [0.0, 0.0, load, 0.0, 0.0])?
+        let bone_eval = bones.read_evaluated_mesh()?.positions
+        let claw_eval = claws.read_evaluated_mesh()?.positions
+        let k = seam[0] * 3u64
+        let carpal_delta = std.f32.sqrt(
+            (bone_eval[k] - bone_rest[k]) * (bone_eval[k] - bone_rest[k])
+            + (bone_eval[k + 1u64] - bone_rest[k + 1u64]) * (bone_eval[k + 1u64] - bone_rest[k + 1u64])
+            + (bone_eval[k + 2u64] - bone_rest[k + 2u64]) * (bone_eval[k + 2u64] - bone_rest[k + 2u64]))
+        let claw_delta = max_delta(claw_rest, claw_eval)
+        if carpal_delta > max_carpal_delta { max_carpal_delta = carpal_delta }
+        if claw_delta > max_claw_delta { max_claw_delta = claw_delta }
+        if carpal_delta > 0.00001 || claw_delta > 0.00001 {
+            baku.set_last_error("guard_v5 load moved carpal seam/claws: side=${pair[0]} seam_delta=${carpal_delta} claw_delta=${claw_delta}")
+            fail baku.BaError { status: baku.BA_ENGINE }
+        }
+    }
+    let _ = dbg("guard_v5 load isolation OK: load=${load} max_carpal_seam_delta=${max_carpal_delta} max_claw_delta=${max_claw_delta}")
+}
+
+priv fn verify_cycle_close(s: baku.Scene, base: Vec<baku.Obj>, frames: u32) needs { baku.Baku } fails { baku.BaError } {
+    s.frame(1u32)?
+    let start_meshes: Vec<Vec<f32>> = []
+    for o in base {
+        let positions = o.read_evaluated_mesh()?.positions
+        start_meshes.push(move positions)
+    }
+    s.frame(frames + 1u32)?
+    let worst = 0.0f32
+    let index = 0u64
+    for o in base {
+        let end = o.read_evaluated_mesh()?.positions
+        let delta = max_delta(start_meshes[index], end)
+        if delta > worst { worst = delta }
+        index += 1u64
+    }
+    if worst > 0.00001 {
+        baku.set_last_error("guard_v5 evaluated 0/360 cycle closure FAILED: max vertex delta=${worst}")
+        fail baku.BaError { status: baku.BA_ENGINE }
+    }
+    let _ = dbg("guard_v5 evaluated cycle closure OK: frame=1 vs frame=${frames + 1u32} max_vertex_delta=${worst}")
+}
+
+priv fn build_preview_sweep(s: baku.Scene, mat: baku.Mat) -> baku.Obj needs { baku.Baku } fails { baku.BaError } {
+    let ys: Vec<f32> = []
+    let zs: Vec<f32> = []
+    ys.push(-8.0)
+    zs.push(0.0)
+    ys.push(3.5)
+    zs.push(0.0)
+    for i in 1..=12 {
+        let a = i.to_f32() * (1.5707963 / 12.0)
+        ys.push(3.5 + 1.5 * std.f32.sin(a))
+        zs.push(1.5 - 1.5 * std.f32.cos(a))
+    }
+    ys.push(5.0)
+    zs.push(200.0)
+    let xyz: Vec<f32> = []
+    for i in 0..ys.len() {
+        xyz.push(-500.0)
+        xyz.push(ys[i])
+        xyz.push(zs[i])
+        xyz.push(500.0)
+        xyz.push(ys[i])
+        xyz.push(zs[i])
+    }
+    let indices: Vec<u32> = []
+    for i in 0..(ys.len() - 1u64) {
+        let a = (i * 2u64).to_u32()
+        indices.push(a)
+        indices.push(a + 1u32)
+        indices.push(a + 3u32)
+        indices.push(a)
+        indices.push(a + 3u32)
+        indices.push(a + 2u32)
+    }
+    let sweep = s.mesh("V5 Copper Studio Sweep", xyz.view_of(), indices.view_of())?
+    let _ = sweep.smooth(80.0)?.mat(mat)?
+    sweep
+}
+
+priv fn preview_lamp(s: baku.Scene, energy: f32, side: f32, eye: [f32; 3], aim: [f32; 3], rgb: [f32; 3]) needs { baku.Baku } fails { baku.BaError } {
+    let lamp = s.light(baku.area(energy, side)
+        .at(eye[0], eye[1], eye[2])
+        .look_at(aim[0], aim[1], aim[2])
+        .color(rgb[0], rgb[1], rgb[2]))?
+    let _ = lamp.hide_from_camera()?
+}
+
+/// Copper palette/catchlights with the established hero camera and dark cove.
+priv fn configure_copper_preview(s: baku.Scene, base: Vec<baku.Obj>) needs { baku.Baku } fails { baku.BaError } {
+    let palette = draconarium.studies.baku.pro.apply(s, base)?
+    let _sweep = build_preview_sweep(s, palette.studio)?
+    preview_lamp(s, 228.0, 1.35, [2.7, -2.4, 3.9], [0.05, -0.05, 0.76], [1.0, 193.0 / 228.0, 157.0 / 228.0])?
+    preview_lamp(s, 167.0, 3.1, [-1.2, -4.0, 1.7], [0.0, 0.0, 0.72], [103.0 / 167.0, 132.0 / 167.0, 1.0])?
+    preview_lamp(s, 570.0, 1.64, [2.3, 3.3, 2.3], [0.0, 0.45, 0.86], [340.0 / 570.0, 415.0 / 570.0, 1.0])?
+    preview_lamp(s, 90.0, 1.41, [-2.9, 2.6, 1.5], [0.0, 0.4, 0.55], [1.0, 64.0 / 90.0, 40.0 / 90.0])?
+    draconarium.studies.baku.copper.add_eye_lights(s)?
+    let eye: [f32; 3] = [4.10, -2.08, 0.87]
+    let aim: [f32; 3] = [0.0, 0.325, 0.758]
+    let focus: [f32; 3] = [0.18, -0.25, 0.66]
+    let dx = aim[0] - eye[0]
+    let dy = aim[1] - eye[1]
+    let dz = aim[2] - eye[2]
+    let length = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+    let focus_m = ((focus[0] - eye[0]) * dx + (focus[1] - eye[1]) * dy + (focus[2] - eye[2]) * dz) / length
+    let camera = baku.camera(45.0).at(eye[0], eye[1], eye[2])
+        .look_at(aim[0], aim[1], aim[2]).dof(focus_m, 6.3)
+    s.shot(baku.Shot { frame: 0u32, name: "Guard V5 Copper Hero", camera })?
+    s.camera_ex(baku.CameraEx { sensor_fit: 2u32, sensor_x_mm: 36.0, sensor_y_mm: 24.0 })?
+    s.sky(0.008, 0.012, 0.020)?
+    s.color_config(baku.ColorConfig { view_transform: "AgX", look: "", exposure: 0.0, gamma: 1.0 })?
+    s.glare(baku.GlareConfig { enabled: 1u32, threshold: 1.45, mix: 0.0, size: 6u32, intensity: 0.045, tint: [1.0, 1.0, 1.0] })?
+    s.render_settings(baku.RenderSettings {
+        max_bounces: 6, diffuse_bounces: 3, glossy_bounces: 3, transmission_bounces: 2,
+        clamp_indirect: 4.0, adaptive_threshold: 0.02,
+    })?
+}
+
+priv fn ensure_output_parent(out: str) needs { baku.Baku, std.sys.Fs } fails { baku.BaError } {
+    let parent = try { std.path.parent(out)? } catch { NotFound { .. } => "" }
+    if parent.is_empty() { return }
+    let created = try {
+        std.sys.Fs.make_dir_all(parent)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !created {
+        baku.set_last_error("guard_v5 cannot create output directory: ${parent}")
+        fail baku.BaError { status: baku.BA_IO }
+    }
+}
+
+priv fn run_scene(s: baku.Scene, frames: u32, fps: u32, max_delta_m: f32, do_render: bool, start_frame: u32, end_frame: u32, out: str, width: u32, height: u32, spp: u32, device: str) needs { baku.Baku, std.sys.Fs } fails { baku.BaError } {
+    if frames != 360u32 || fps != 30u32 {
+        baku.set_last_error("guard_v5 V5 scene expects frames=360 fps=30")
+        fail baku.BaError { status: baku.BA_INVALID_ARGUMENT }
+    }
+    let body_path = baku.arg_str("body", DEFAULT_BODY)
+    let parts_path = baku.arg_str("parts", DEFAULT_PARTS)
+    let dir = baku.arg_str("channels_dir", DEFAULT_CHANNELS)
+    let blink_target = baku.arg_str("blink_target", "")
+    let blink_half = baku.arg_str("blink_half", "")
+    let body_targets: [str; 5] = [
+        baku.arg_str("breath_body", "${dir}/breath-body.obj"),
+        baku.arg_str("neck_body", "${dir}/neck-body.obj"),
+        baku.arg_str("load_body", "${dir}/load-body.obj"),
+        baku.arg_str("settle_body", "${dir}/settle-body.obj"),
+        baku.arg_str("tail_body", "${dir}/tail-body.obj"),
+    ]
+    let parts_targets: [str; 5] = [
+        baku.arg_str("breath_parts", "${dir}/breath-parts.obj"),
+        baku.arg_str("neck_parts", "${dir}/neck-parts.obj"),
+        baku.arg_str("load_parts", "${dir}/load-parts.obj"),
+        baku.arg_str("settle_parts", "${dir}/settle-parts.obj"),
+        baku.arg_str("tail_parts", "${dir}/tail-parts.obj"),
+    ]
+    let missing = ""
+    append_missing(body_path, mut missing)
+    append_missing(parts_path, mut missing)
+    if !blink_target.is_empty() { append_missing(blink_target, mut missing) }
+    if !blink_half.is_empty() { append_missing(blink_half, mut missing) }
+    if !blink_half.is_empty() && blink_target.is_empty() {
+        baku.set_last_error("guard_v5 blink_half requires blink_target as the closed target")
+        fail baku.BaError { status: baku.BA_INVALID_ARGUMENT }
+    }
+    for i in 0..5u64 {
+        append_missing(body_targets[i], mut missing)
+        append_missing(parts_targets[i], mut missing)
+    }
+    if !missing.is_empty() {
+        baku.set_last_error("guard_v5 missing required V5 inputs:${missing}")
+        fail baku.BaError { status: baku.BA_IO }
+    }
+    let _ = s.import_asset(parts_path)?
+    let _ = s.import_asset(body_path)?
+    let base = s.scene_objects()?
+    let body_count = 0u32
+    let parts_count = 0u32
+    for o in base {
+        if o.name()? == "body" { body_count += 1u32 } else { parts_count += 1u32 }
+    }
+    if body_count != 1u32 || parts_count != 32u32 {
+        baku.set_last_error("guard_v5 base pair must import one body and 32 fixed groups; got body=${body_count} parts=${parts_count}")
+        fail baku.BaError { status: baku.BA_ENGINE }
+    }
+    let counts = add_v5_targets(s, base, body_targets, parts_targets, max_delta_m)?
+    set_all_weights(base, [0.0, 0.0, 0.0, 0.0, 0.0])?
+    let external_blink = add_face_keys(s, base, blink_target, blink_half)?
+    let external_half = !blink_half.is_empty()
+    for o in base { let _ = o.interp(4u32, baku.Interp.Linear)? }
+    let keyed = 0u64
+    let frame = 1u32
+    while frame <= frames {
+        let t = (frame - 1u32).to_f32() / fps.to_f32()
+        key_face_pose(s, frame, t, external_blink, external_half)?
+        if (frame - 1u32) % 2u32 == 0u32 || frame == frames {
+            key_all_weights(base, frame, channel_weights(t))?
+            keyed += 1u64
+        }
+        frame += 1u32
+    }
+    key_face_pose(s, frames + 1u32, CYCLE, external_blink, external_half)?
+    key_all_weights(base, frames + 1u32, channel_weights(CYCLE))?
+    verify_face_follow(s)?
+    verify_evaluated_scene(s, base, fps)?
+    verify_carpal_load_isolation(s, fps)?
+    verify_cycle_close(s, base, frames)?
+    verify_face_cycle(s, frames)?
+    let blink_mode = if external_half { "external-half-close-eyelids-only" } else if external_blink { "external-close-eyelids-only" } else { "procedural-H-pivot" }
+    let _ = dbg("guard_v5 targets OK: body/parts pairs breath=${counts[0]}/${counts[1]} neck=${counts[2]}/${counts[3]} load=${counts[4]}/${counts[5]} settle=${counts[6]}/${counts[7]} tail=${counts[8]}/${counts[9]} blink_mode=${blink_mode} gaze_keys=once keyed_frames=${keyed} max_delta=${max_delta_m}")
+    if do_render {
+        if start_frame == 0u32 || end_frame < start_frame || end_frame > frames {
+            baku.set_last_error("guard_v5 render range must satisfy 1 <= start_frame <= end_frame <= frames")
+            fail baku.BaError { status: baku.BA_INVALID_ARGUMENT }
+        }
+        configure_copper_preview(s, base)?
+        s.fps(fps)?
+        s.frame_range(1i32, frames.to_i32())?
+        s.frame(start_frame)?
+        let film = baku.Film { width, height, samples: spp, device: device.clone(), engine: "CYCLES", shutter: 0.0, denoise: true }
+        ensure_output_parent(out)?
+        s.render_video(film, out, baku.RenderVideoOptions {
+            start_frame,
+            end_frame,
+            step: 1u32,
+            fps_num: fps,
+            fps_den: 1u32,
+            preset: baku.BA_VIDEO_PREVIEW,
+            format: baku.BA_SEQ_PNG,
+            overwrite: true,
+            denoise: true,
+            log_progress: true,
+        })?
+    }
+    s.frame_range(1i32, frames.to_i32())?
+    s.frame(1u32)?
+    s.lint()?
+}
+
+pub fn run(s: baku.Scene) needs { baku.Baku, std.sys.Fs } fails { baku.BaError } {
+    let mode = baku.arg_str("mode", "timing")
+    let frames = baku.arg_u32("frames", 360u32)
+    let fps = baku.arg_u32("fps", 30u32)
+    let dry = baku.arg_bool("dry", true)
+    let max_delta_m = baku.arg_f32("max_delta", 0.5)
+    if mode == "probe" {
+        verify_signed_weights(s)?
+        return
+    }
+    if mode == "scene" || mode == "preview" || mode == "render" {
+        if mode == "scene" && !dry {
+            baku.set_last_error("guard_v5 scene mode is dry-only; use preview/render with dry=false to render")
+            fail baku.BaError { status: baku.BA_INVALID_ARGUMENT }
+        }
+        let preview = mode == "preview"
+        let start_default = if preview { 1u32 } else { 1u32 }
+        let end_default = if preview { 48u32 } else { frames }
+        let start_frame = baku.arg_u32("start_frame", start_default)
+        let end_frame = baku.arg_u32("end_frame", end_default)
+        let out = baku.arg_str("out", "/tmp/opencode/draco-baku/renders/guard-v5-preview-baku.mp4")
+        let width = baku.arg_u32("width", 480u32)
+        let height = baku.arg_u32("height", 270u32)
+        let spp = baku.arg_u32("spp", 8u32)
+        let device = baku.arg_str("device", "CPU")
+        let do_render = !dry && mode != "scene"
+        run_scene(s, frames, fps, max_delta_m, do_render, start_frame, end_frame, out, width, height, spp, device)?
+        return
+    }
+    if mode != "timing" {
+        baku.set_last_error("guard_v5 mode must be timing, probe, scene, preview, or render")
+        fail baku.BaError { status: baku.BA_INVALID_ARGUMENT }
+    }
+    if !dry {
+        baku.set_last_error("guard_v5 is dry-only; use mode=scene for V5 scene/morph validation")
+        fail baku.BaError { status: baku.BA_INVALID_ARGUMENT }
+    }
+    verify_timing(frames, fps)?
+    let _ = s
+}

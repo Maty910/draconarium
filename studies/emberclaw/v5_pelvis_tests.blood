@@ -1,0 +1,35 @@
+namespace emberclaw.v5_pelvis_tests
+
+test "tail base widens and tail tip region is untouched" {
+    let base = emberclaw.v3(0.20, 0.60, -0.55)
+    let tip = emberclaw.v3(0.10, 0.40, -1.20)
+    assert emberclaw.v5_pelvis.tail_point(base).x > base.x * 1.15
+    assert emberclaw.v5_pelvis.tail_point(tip).x == tip.x
+}
+
+test "thigh dome lowers and pulls inward at the rear; planted foot stays fixed" {
+    let dome = emberclaw.v3(0.30, 0.76, -0.55)
+    let foot = emberclaw.v3(0.34, 0.03, -0.30)
+    let moved = emberclaw.v5_pelvis.thigh_point(dome, 1.0)
+    assert moved.y < dome.y - 0.05 && moved.x < dome.x - 0.03
+    assert emberclaw.v5_pelvis.thigh_point(foot, 1.0).y == foot.y
+    assert emberclaw.v5_pelvis.thigh_point(emberclaw.v3(-0.30, 0.76, -0.55), -1.0).x > -0.30 + 0.03
+}
+
+test "OBJ pass keeps faces and leaves other groups byte-identical" {
+    let input = "o tail_0\nv 0.2 0.6 -0.55\nvn 0 1 0\nf 1//1 1//1 1//1\no head\nv 0.1 1.0 0.8\nvn 0 1 0\nf 2//2 2//2 2//2\n"
+    let src = std.bytes.of_str(input)
+    let out = emberclaw.v5_pelvis.adapt_obj(src.view_of())
+    let s = out.to_str() ?? ""
+    assert emberclaw.v5_haunch.topology_preserved(src.view_of(), out.view_of())
+    assert s.contains("v 0.1 1.0 0.8")
+    assert !s.contains("v 0.2 0.6 -0.55")
+}
+
+test "tail-base widening ramps in smoothly from the torso (no step at the junction)" {
+    let front = emberclaw.v3(0.20, 0.60, -0.26)
+    assert emberclaw.v5_pelvis.tail_point(front).x == front.x
+    let mid = emberclaw.v5_pelvis.tail_point(emberclaw.v3(0.20, 0.60, -0.41)).x
+    let rear = emberclaw.v5_pelvis.tail_point(emberclaw.v3(0.20, 0.60, -0.56)).x
+    assert mid > 0.20 && rear > mid
+}

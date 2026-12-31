@@ -1,0 +1,418 @@
+/// Independent final eye/lid stage for variant I.
+///
+/// Input is the post-triceps I/emberclaw.obj. The two outputs retain every
+/// non-eye group and face, replace the inherited eyelid faces with paired
+/// orbital caps, and share the exact same face/index topology:
+///   emberclaw.obj       = curious common gaze, lids open
+///   emberclaw-close.obj = same gaze, lids fully closed
+///
+/// Iris/pupil geometry is re-aimed rigidly from the I fit toward one distant
+/// common focus. Eye centers and pupil dimensions are preserved. Lid geometry
+/// uses a skull-derived shared frame, independent of that gaze rotation.
+namespace emberclaw.v5_eyes_final
+
+priv const GRID_X: u64 = 23
+priv const GRID_Y: u64 = 23
+/// Measured orbital globe envelope in the common cranial frame. The source
+/// iris/pupil bounds give a 0.104–0.116 m half-span; the small margin keeps
+/// the swept shell outside the cornea without extending beyond the canthi.
+priv const GLOBE_RX: f32 = 0.116
+priv const GLOBE_RY: f32 = 0.132
+priv const GLOBE_RZ: f32 = 0.125
+priv const CLEARANCE: f32 = 0.003
+/// Spherical lid shell is the measured globe radius plus the 3 mm clearance.
+priv const LID_SPHERE_RADIUS: f32 = GLOBE_RY + CLEARANCE
+
+priv fn skip_ws(data: [u8], i_in: u64, end: u64) -> u64 {
+    let i = i_in
+    while i < end && (data[i] == 32u8 || data[i] == 9u8) { i += 1 }
+    i
+}
+
+priv fn token_end(data: [u8], i_in: u64, end: u64) -> u64 {
+    let i = i_in
+    while i < end && data[i] != 32u8 && data[i] != 9u8 { i += 1 }
+    i
+}
+
+priv fn number(data: [u8], start: u64, end: u64) -> f32 {
+    (std.num.parse_f64(std.text.from_utf8_slice(data[start..end]) ?? "") ?? 0.0).to_f32()
+}
+
+priv fn triple(data: [u8], start: u64, end: u64) -> emberclaw.V3 {
+    let a = skip_ws(data, start, end)
+    let b = token_end(data, a, end)
+    let c = skip_ws(data, b, end)
+    let d = token_end(data, c, end)
+    let e = skip_ws(data, d, end)
+    let f = token_end(data, e, end)
+    emberclaw.v3(number(data, a, b), number(data, c, d), number(data, e, f))
+}
+
+priv fn is_record(data: [u8], start: u64, end: u64, a: u8, b: u8) -> bool {
+    end - start >= 2u64 && data[start] == a && data[start + 1u64] == b
+}
+
+priv fn ocular_group(name: str) -> bool {
+    name == "eye_iris_r" || name == "eye_iris_l"
+        || name == "pupil_r" || name == "pupil_l"
+}
+
+priv fn side_for_group(name: str) -> f32 {
+    if name.ends_with("_r") { 1.0 } else { -1.0 }
+}
+
+priv fn eye_source_center(side: f32) -> emberclaw.V3 {
+    if side > 0.0 { emberclaw.v3(0.28509003, 1.13106496, 0.85168773) }
+    else { emberclaw.v3(0.03347230, 1.18595609, 1.12865476) }
+}
+
+priv fn eye_source_normal(side: f32) -> emberclaw.V3 {
+    if side > 0.0 { emberclaw.v3(0.98919253, -0.14654517, 0.00475959).unit() }
+    else { emberclaw.v3(0.98749060, -0.14770134, -0.05519627).unit() }
+}
+
+priv fn eye_forward() -> emberclaw.V3 {
+    emberclaw.v3(0.713983, -0.170518, 0.679082).unit()
+}
+
+priv fn repositioned_center(side: f32) -> emberclaw.V3 {
+    eye_source_center(side).add(eye_forward().mul(0.065))
+}
+
+priv fn common_focus() -> emberclaw.V3 {
+    eye_source_center(1.0).add(eye_source_center(-1.0)).mul(0.5)
+        .add(eye_forward().mul(5.0))
+}
+
+priv fn eye_rotate_between(v: emberclaw.V3, from: emberclaw.V3, to: emberclaw.V3) -> emberclaw.V3 {
+    let cross = from.cross(to)
+    let sin_angle = cross.length()
+    let cos_angle = std.f32.clamp(from.dot(to), -1.0, 1.0)
+    if sin_angle < 1.0e-7 { return v }
+    let axis = cross.mul(1.0 / sin_angle)
+    let angle = std.f32.atan2(sin_angle, cos_angle)
+    v.mul(std.f32.cos(angle))
+        .add(axis.cross(v).mul(std.f32.sin(angle)))
+        .add(axis.mul(axis.dot(v) * (1.0 - std.f32.cos(angle))))
+}
+
+priv fn eye_canonical_rotate(v: emberclaw.V3, side: f32) -> emberclaw.V3 {
+    let source_normal = eye_source_normal(side)
+    let source_up_raw = emberclaw.v3(0.716, -0.171, 0.681).unit()
+    let source_up = source_up_raw.sub(source_normal.mul(source_up_raw.dot(source_normal))).unit()
+    let source_right = source_up.cross(source_normal).unit()
+    let target_forward = eye_forward()
+    let target_up = source_up_raw.sub(target_forward.mul(source_up_raw.dot(target_forward))).unit()
+    let target_right = target_up.cross(target_forward).unit()
+    target_right.mul(v.dot(source_right))
+        .add(target_up.mul(v.dot(source_up)))
+        .add(target_forward.mul(v.dot(source_normal)))
+}
+
+priv fn source_eye_point(p: emberclaw.V3, side: f32) -> emberclaw.V3 {
+    let c = repositioned_center(side)
+    let to = curious_focus().sub(c).unit()
+    eye_source_center(side).add(eye_rotate_between(p.sub(c), to, eye_source_normal(side)))
+}
+
+priv fn source_eye_normal(n: emberclaw.V3, side: f32) -> emberclaw.V3 {
+    let to = curious_focus().sub(repositioned_center(side)).unit()
+    eye_rotate_between(n, to, eye_source_normal(side)).unit()
+}
+
+priv fn curious_eye_point(p: emberclaw.V3, side: f32) -> emberclaw.V3 {
+    let source = source_eye_point(p, side)
+    let aim = gaze_direction(side)
+    repositioned_center(side).add(
+        eye_rotate_between(eye_canonical_rotate(source.sub(eye_source_center(side)), side),
+            eye_forward(), aim))
+}
+
+priv fn curious_eye_normal(n: emberclaw.V3, side: f32) -> emberclaw.V3 {
+    let source = source_eye_normal(n, side)
+    let aim = gaze_direction(side)
+    eye_rotate_between(eye_canonical_rotate(source, side), eye_forward(), aim).unit()
+}
+
+priv fn group_name(data: [u8], start: u64, end: u64) -> str {
+    let a = skip_ws(data, start + 2u64, end)
+    std.text.from_utf8_slice(data[a..end]) ?? ""
+}
+
+priv fn rest_gaze_point(p: emberclaw.V3, side: f32) -> emberclaw.V3 {
+    curious_eye_point(p, side)
+}
+
+priv fn rest_gaze_normal(n: emberclaw.V3, side: f32) -> emberclaw.V3 {
+    curious_eye_normal(n, side)
+}
+
+/// One head-space basis shared by both casquetes. Its origin is the midpoint
+/// of the two repositioned eye centers; its forward is the cranial axis.
+pub fn common_frame() -> (emberclaw.V3, emberclaw.V3, emberclaw.V3, emberclaw.V3) {
+    let forward = eye_forward()
+    let right_seed = emberclaw.v3(-0.677, 0.137, 0.725)
+    let right = right_seed.sub(forward.mul(right_seed.dot(forward))).unit()
+    let up = right.cross(forward).unit()
+    let center = repositioned_center(1.0).add(repositioned_center(-1.0)).mul(0.5)
+    (center, right, forward, up)
+}
+
+pub fn eye_center(side: f32) -> emberclaw.V3 {
+    repositioned_center(side)
+}
+
+pub fn curious_focus() -> emberclaw.V3 { common_focus() }
+
+pub fn gaze_direction(side: f32) -> emberclaw.V3 {
+    curious_focus().sub(repositioned_center(side)).unit()
+}
+
+pub fn open_lower_edge(x: f32, side: f32) -> f32 {
+    let _ = side
+    0.122 - 1.2 * x * x
+}
+
+pub fn closed_lower_edge(x: f32, side: f32) -> f32 {
+    let _ = side
+    -0.132 + 0.006 * x * x
+}
+
+/// Front envelope of the fitted globe ellipsoid at a horizontal frame offset.
+pub fn globe_front_depth(x: f32) -> f32 {
+    let radial = std.f32.max(1.0 - (x * x) / (GLOBE_RX * GLOBE_RX), 0.0)
+    GLOBE_RZ * std.f32.sqrt(radial)
+}
+
+/// Parametric spherical cap. Horizontal angle continues past both lateral
+/// tangencies, putting the ends behind the orbit instead of leaving side flaps.
+pub fn lid_point(side: f32, x: f32, y: f32, closed: bool) -> emberclaw.V3 {
+    let frame = common_frame()
+    let c = eye_center(side)
+    let lower = if closed { closed_lower_edge(x, side) } else { open_lower_edge(x, side) }
+    let top = 0.132 - 0.008 * x * x
+    let vertical = lower + (top - lower) * y
+    let horizontal = (x / 0.108) * (110.0 * 3.14159265 / 180.0)
+    let vertical_angle = std.f32.asin(std.f32.clamp(vertical / LID_SPHERE_RADIUS, -0.999, 0.999))
+    let ring = LID_SPHERE_RADIUS * std.f32.cos(vertical_angle)
+    let lateral = ring * std.f32.sin(horizontal)
+    let depth = ring * std.f32.cos(horizontal)
+    c.add(frame.1.mul(lateral))
+        .add(frame.3.mul(LID_SPHERE_RADIUS * std.f32.sin(vertical_angle)))
+        .add(frame.2.mul(depth))
+}
+
+pub fn lid_normal(side: f32, x: f32, y: f32, closed: bool) -> emberclaw.V3 {
+    let p = lid_point(side, x, y, closed).sub(eye_center(side))
+    p.unit()
+}
+
+/// Interpolated blink vertex projected back onto the spherical lid shell.
+/// Linear OBJ shape-key interpolation otherwise cuts the chord through the
+/// globe at intermediate weights; this is the required evaluator contract.
+pub fn blink_lid_point(side: f32, x: f32, y: f32, blink: f32) -> emberclaw.V3 {
+    let open_p = lid_point(side, x, y, false)
+    let closed_p = lid_point(side, x, y, true)
+    let raw = open_p.add(closed_p.sub(open_p).mul(blink))
+    let delta = raw.sub(eye_center(side))
+    let radius = delta.length()
+    let corrected = delta.mul(LID_SPHERE_RADIUS / std.f32.max(radius, 1.0e-6))
+    eye_center(side).add(corrected)
+}
+
+pub fn lid_vertex_count() -> u64 { 2u64 * GRID_X * GRID_Y }
+pub fn lid_face_count() -> u64 { 2u64 * (GRID_X - 1u64) * (GRID_Y - 1u64) * 2u64 }
+
+priv fn append_lid_faces(mut out: std.bytes.Bytes, first_v: u64, first_n: u64) {
+    for side_index in 0..2u64 {
+        for j in 0..(GRID_Y - 1u64) {
+            for i in 0..(GRID_X - 1u64) {
+                let local = side_index * GRID_X * GRID_Y + j * GRID_X + i
+                let a = first_v + local
+                let b = a + GRID_X
+                let c = b + 1u64
+                let d = a + 1u64
+                let normal_a = first_n + local
+                let normal_b = normal_a + GRID_X
+                let normal_c = normal_b + 1u64
+                let normal_d = normal_a + 1u64
+                out.push_str("f ${a}//${normal_a} ${b}//${normal_b} ${c}//${normal_c}\n")
+                out.push_str("f ${a}//${normal_a} ${c}//${normal_c} ${d}//${normal_d}\n")
+            }
+        }
+    }
+}
+
+priv fn convert(source: [u8], blink: f32) -> (Vec<u8>, u64, u64, u64) {
+    let out = std.bytes.Bytes.with_capacity(source.len)
+    let active = ""
+    let vertices = 0u64
+    let normals = 0u64
+    let transformed = 0u64
+    let removed_lid_faces = 0u64
+    let lid_vertices = 0u64
+    let lid_normals = 0u64
+    let lid_first_v = 0u64
+    let lid_first_n = 0u64
+    let lid_faces_written = false
+    let i = 0u64
+    while i < source.len {
+        let start = i
+        while i < source.len && source[i] != 10u8 { i += 1 }
+        if i < source.len { i += 1 }
+        let end = if i > start && source[i - 1u64] == 10u8 { i - 1u64 } else { i }
+        let cr_end = if end > start && source[end - 1u64] == 13u8 { end - 1u64 } else { end }
+        let line = source[start..i]
+        if is_record(source, start, cr_end, 111u8, 32u8) {
+            let next = group_name(source, start, cr_end)
+            if next != "v5_replaced_head_index_reserve" {
+                active = next
+                out.push_bytes(line)
+            }
+        } else if is_record(source, start, cr_end, 103u8, 32u8)
+            || is_record(source, start, cr_end, 117u8, 115u8)
+            || is_record(source, start, cr_end, 115u8, 32u8) {
+            out.push_bytes(line)
+        } else if is_record(source, start, cr_end, 102u8, 32u8) && active == "eyelids" {
+            removed_lid_faces += 1u64
+            if !lid_faces_written {
+                append_lid_faces(mut out, lid_first_v, lid_first_n)
+                lid_faces_written = true
+            }
+        } else if is_record(source, start, cr_end, 118u8, 32u8) {
+            vertices += 1u64
+            if active == "eyelids" {
+                if lid_first_v == 0u64 { lid_first_v = vertices }
+                let local = lid_vertices % (GRID_X * GRID_Y)
+                let side = if lid_vertices < GRID_X * GRID_Y { 1.0 } else { -1.0 }
+                let span = 0.108
+                let x = -span + 2.0 * span * (local % GRID_X).to_f32() / (GRID_X - 1u64).to_f32()
+                let y = (local / GRID_X).to_f32() / (GRID_Y - 1u64).to_f32()
+                let p = blink_lid_point(side, x, y, blink)
+                out.push_str("v ${p.x} ${p.y} ${p.z}\n")
+                lid_vertices += 1u64
+            } else if ocular_group(active) {
+                let p = triple(source, start + 2u64, cr_end)
+                let q = rest_gaze_point(p, side_for_group(active))
+                out.push_str("v ${q.x} ${q.y} ${q.z}\n")
+                transformed += 1u64
+            } else {
+                out.push_bytes(line)
+            }
+        } else if is_record(source, start, cr_end, 118u8, 110u8)
+            && cr_end - start >= 3u64 && source[start + 2u64] == 32u8 {
+            normals += 1u64
+            if active == "eyelids" {
+                if lid_first_n == 0u64 { lid_first_n = normals }
+                let local = lid_normals % (GRID_X * GRID_Y)
+                let side = if lid_normals < GRID_X * GRID_Y { 1.0 } else { -1.0 }
+                let span = 0.108
+                let x = -span + 2.0 * span * (local % GRID_X).to_f32() / (GRID_X - 1u64).to_f32()
+                let y = (local / GRID_X).to_f32() / (GRID_Y - 1u64).to_f32()
+                let open_n = lid_normal(side, x, y, false)
+                let closed_n = lid_normal(side, x, y, true)
+                let n = open_n.add(closed_n.sub(open_n).mul(blink)).unit()
+                out.push_str("vn ${n.x} ${n.y} ${n.z}\n")
+                lid_normals += 1u64
+            } else if ocular_group(active) {
+                let n = triple(source, start + 3u64, cr_end)
+                let q = rest_gaze_normal(n, side_for_group(active))
+                out.push_str("vn ${q.x} ${q.y} ${q.z}\n")
+            } else {
+                out.push_bytes(line)
+            }
+        } else {
+            out.push_bytes(line)
+        }
+    }
+    (std.bytes.Bytes.into_vec(move out), transformed, removed_lid_faces, lid_vertices)
+}
+
+pub fn open_obj(source: [u8]) -> (Vec<u8>, u64, u64, u64) { convert(source, 0.0) }
+pub fn half_obj(source: [u8]) -> (Vec<u8>, u64, u64, u64) { convert(source, 0.5) }
+pub fn close_obj(source: [u8]) -> (Vec<u8>, u64, u64, u64) { convert(source, 1.0) }
+
+pub fn topology_signature(source: [u8]) -> (u64, u64, u64, u64, u64) {
+    let verts = 0u64
+    let faces = 0u64
+    let lids = 0u64
+    let groups = 0u64
+    let all_groups = 0u64
+    let active = ""
+    let i = 0u64
+    while i < source.len {
+        let start = i
+        while i < source.len && source[i] != 10u8 { i += 1 }
+        if i < source.len { i += 1 }
+        let end = if i > start && source[i - 1u64] == 10u8 { i - 1u64 } else { i }
+        let cr_end = if end > start && source[end - 1u64] == 13u8 { end - 1u64 } else { end }
+        if is_record(source, start, cr_end, 111u8, 32u8) {
+            active = group_name(source, start, cr_end)
+            all_groups += 1u64
+            if active == "eyelids" { groups += 1u64 }
+        } else if is_record(source, start, cr_end, 118u8, 32u8) {
+            verts += 1u64
+            if active == "eyelids" { lids += 1u64 }
+        } else if is_record(source, start, cr_end, 102u8, 32u8) {
+            faces += 1u64
+        }
+    }
+    (verts, faces, lids, groups, all_groups)
+}
+
+pub fn visible_group_count(source: [u8]) -> u64 {
+    let count = 0u64
+    let i = 0u64
+    while i < source.len {
+        let start = i
+        while i < source.len && source[i] != 10u8 { i += 1 }
+        let end = i
+        if i < source.len { i += 1 }
+        if is_record(source, start, end, 111u8, 32u8) {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn same_bytes(a: [u8], a_start: u64, a_end: u64, b: [u8], b_start: u64, b_end: u64) -> bool {
+    if a_end - a_start != b_end - b_start { return false }
+    for i in 0..(a_end - a_start) {
+        if a[a_start + i] != b[b_start + i] { return false }
+    }
+    true
+}
+
+/// Confirms the paired OBJ contract: all group/material/smoothing/face records
+/// match byte-for-byte, as do every vertex/normal outside the appended lids.
+pub fn same_non_lid_payload(a: [u8], b: [u8]) -> bool {
+    let ai = 0u64
+    let bi = 0u64
+    let active_a = ""
+    let active_b = ""
+    while ai < a.len && bi < b.len {
+        let a_start = ai
+        let b_start = bi
+        while ai < a.len && a[ai] != 10u8 { ai += 1 }
+        while bi < b.len && b[bi] != 10u8 { bi += 1 }
+        let a_end = ai
+        let b_end = bi
+        if ai < a.len { ai += 1 }
+        if bi < b.len { bi += 1 }
+        let a_is_obj = is_record(a, a_start, a_end, 111u8, 32u8)
+        let b_is_obj = is_record(b, b_start, b_end, 111u8, 32u8)
+        if a_is_obj { active_a = group_name(a, a_start, a_end) }
+        if b_is_obj { active_b = group_name(b, b_start, b_end) }
+        let a_geom = is_record(a, a_start, a_end, 118u8, 32u8)
+            || (a_end - a_start >= 3u64 && a[a_start] == 118u8
+                && a[a_start + 1u64] == 110u8 && a[a_start + 2u64] == 32u8)
+        let b_geom = is_record(b, b_start, b_end, 118u8, 32u8)
+            || (b_end - b_start >= 3u64 && b[b_start] == 118u8
+                && b[b_start + 1u64] == 110u8 && b[b_start + 2u64] == 32u8)
+        let skip_geometry = active_a == "eyelids" && active_b == "eyelids" && a_geom && b_geom
+        if !skip_geometry && !same_bytes(a, a_start, a_end, b, b_start, b_end) { return false }
+    }
+    ai == a.len && bi == b.len
+}
+

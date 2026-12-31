@@ -1,0 +1,160 @@
+/// Thumb-claw pass for the pro arms: the ivory carpal nail from V4 is moved
+/// onto the medial thumb and enlarged (longer and much thicker) so it reads as
+/// a real claw that hooks down to the planted floor contact. Topology, UVs and
+/// every group other than wing_r_claws / wing_l_claws are copied verbatim.
+namespace emberclaw.v5_arm_claws
+
+/// Authored nail root relative to the wrist (side-signed x), measured on V4.
+pub const ROOT_REL_X: f32 = 0.005
+pub const ROOT_REL_Y: f32 = -0.004
+pub const ROOT_REL_Z: f32 = 0.020
+/// Authored tip relative to the wrist.
+pub const TIP_REL_X: f32 = 0.014
+pub const TIP_REL_Y: f32 = -0.067
+pub const TIP_REL_Z: f32 = 0.076
+/// New root relative to the wrist: the distal thumb (matches anatomy.blood).
+pub const NEW_REL_X: f32 = -0.026
+pub const NEW_REL_Y: f32 = 0.0025
+pub const NEW_REL_Z: f32 = 0.082
+pub const LENGTH_SCALE: f32 = 0.90
+pub const CROSS_SCALE: f32 = 1.45
+
+priv fn side_of(name: str) -> f32 {
+    if name == "wing_r_claws" { 1.0 } else if name == "wing_l_claws" { -1.0 } else { 0.0 }
+}
+
+priv fn near_wrist(p: emberclaw.V3, side: f32) -> bool {
+    let w = emberclaw.v5_wing_pts(side).wrist
+    let rel = p.sub(w)
+    rel.x * side > -0.045 && rel.x * side < 0.050
+        && rel.y > -0.085 && rel.y < 0.040
+        && rel.z > 0.004 && rel.z < 0.110
+}
+
+priv fn axis(side: f32) -> emberclaw.V3 {
+    emberclaw.v3(
+        (TIP_REL_X - ROOT_REL_X) * side, TIP_REL_Y - ROOT_REL_Y, TIP_REL_Z - ROOT_REL_Z).unit()
+}
+
+/// Direction the claw hangs after the pass: mostly down, curling inward and a
+/// little forward, so it reads as a planted thumb claw instead of a forward spike.
+priv fn new_axis(side: f32) -> emberclaw.V3 {
+    emberclaw.v3(-0.35 * side, -1.0, 0.35).unit()
+}
+
+/// Rodrigues rotation taking the authored axis onto `new_axis`.
+priv fn rotate(v: emberclaw.V3, side: f32) -> emberclaw.V3 {
+    let a = axis(side)
+    let b = new_axis(side)
+    let k = a.cross(b)
+    let c = a.dot(b)
+    v.mul(c).add(k.cross(v)).add(k.mul(k.dot(v) / (1.0 + c)))
+}
+
+/// Scales a nail vertex about the authored root (length / cross-section),
+/// rotates it onto the new hanging axis and re-roots it on the distal thumb.
+pub fn claw_point(p: emberclaw.V3, side: f32) -> emberclaw.V3 {
+    if side == 0.0 || !near_wrist(p, side) { return p }
+    let w = emberclaw.v5_wing_pts(side).wrist
+    let root = w.add(emberclaw.v3(ROOT_REL_X * side, ROOT_REL_Y, ROOT_REL_Z))
+    let target = w.add(emberclaw.v3(NEW_REL_X * side, NEW_REL_Y, NEW_REL_Z))
+    let a = axis(side)
+    let d = p.sub(root)
+    let along = a.mul(d.dot(a))
+    let across = d.sub(along)
+    target.add(rotate(along.mul(LENGTH_SCALE).add(across.mul(CROSS_SCALE)), side))
+}
+
+pub fn claw_normal(n: emberclaw.V3, side: f32) -> emberclaw.V3 {
+    let a = axis(side)
+    let na = a.mul(n.dot(a))
+    rotate(na.mul(1.0 / LENGTH_SCALE).add(n.sub(na).mul(1.0 / CROSS_SCALE)), side).unit()
+}
+
+priv fn skip_ws(data: [u8], i_in: u64, end: u64) -> u64 {
+    let i = i_in
+    while i < end && (data[i] == 32u8 || data[i] == 9u8) { i += 1 }
+    i
+}
+
+priv fn token_end(data: [u8], i_in: u64, end: u64) -> u64 {
+    let i = i_in
+    while i < end && data[i] != 32u8 && data[i] != 9u8 { i += 1 }
+    i
+}
+
+priv fn number(data: [u8], start: u64, end: u64) -> f32 {
+    let parsed = std.num.parse_f64(std.text.from_utf8_slice(data[start..end]) ?? "0") ?? 0.0
+    parsed.to_f32()
+}
+
+priv fn triple(data: [u8], start: u64, end: u64) -> emberclaw.V3 {
+    let a = skip_ws(data, start, end)
+    let b = token_end(data, a, end)
+    let c = skip_ws(data, b, end)
+    let d = token_end(data, c, end)
+    let e = skip_ws(data, d, end)
+    let f = token_end(data, e, end)
+    emberclaw.v3(number(data, a, b), number(data, c, d), number(data, e, f))
+}
+
+priv fn line_name(data: [u8], start: u64, end: u64, prefix_len: u64) -> str {
+    let a = skip_ws(data, start + prefix_len, end)
+    std.text.from_utf8_slice(data[a..end]) ?? ""
+}
+
+priv fn copy_line(mut out: std.bytes.Bytes, source: [u8], start: u64, end: u64, had_nl: bool) {
+    out.push_bytes(source[start..end])
+    if had_nl { out.push_byte(10u8) }
+}
+
+/// Rewrite only vertices/normals of the two wing claw objects; vertex n and
+/// normal n of an object are index-aligned in the V4 source (as in v5_haunch).
+pub fn adapt_obj(source: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(source.len)
+    let active: str = ""
+    let moved: Vec<bool> = Vec.new<bool>()
+    let normal_index = 0u64
+    let i = 0u64
+    while i < source.len {
+        let start = i
+        while i < source.len && source[i] != 10u8 { i += 1 }
+        let end = i
+        let had_nl = i < source.len
+        if had_nl { i += 1 }
+        let cr_end = if end > start && source[end - 1u64] == 13u8 { end - 1u64 } else { end }
+        let len = cr_end - start
+        if len >= 2u64 && source[start] == 111u8 && source[start + 1u64] == 32u8 {
+            active = line_name(source, start, cr_end, 2u64)
+            moved.clear()
+            normal_index = 0u64
+            copy_line(mut out, source, start, end, had_nl)
+        } else if len >= 2u64 && source[start] == 118u8 && source[start + 1u64] == 32u8 {
+            let side = side_of(active)
+            if side == 0.0 {
+                copy_line(mut out, source, start, end, had_nl)
+            } else {
+                let original = triple(source, start + 2u64, cr_end)
+                let q = claw_point(original, side)
+                moved.push(near_wrist(original, side))
+                out.push_str("v ${q.x} ${q.y} ${q.z}")
+                if had_nl { out.push_byte(10u8) }
+            }
+        } else if len >= 3u64 && source[start] == 118u8 && source[start + 1u64] == 110u8
+            && source[start + 2u64] == 32u8 && side_of(active) != 0.0 {
+            let side = side_of(active)
+            let hit = if normal_index < moved.len() { moved[normal_index] } else { false }
+            normal_index += 1u64
+            if hit {
+                let n = claw_normal(triple(source, start + 3u64, cr_end), side)
+                out.push_str("vn ${n.x} ${n.y} ${n.z}")
+                if had_nl { out.push_byte(10u8) }
+            } else {
+                copy_line(mut out, source, start, end, had_nl)
+            }
+        } else {
+            copy_line(mut out, source, start, end, had_nl)
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

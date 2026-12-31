@@ -1,0 +1,56 @@
+namespace emberclaw.v5_haunch_tests
+
+priv fn near(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.abs(a - b) <= tol
+}
+
+test "rump drops while the higher chest and head-side transition stay unchanged" {
+    let rump = emberclaw.v3(0.0, 0.70, -0.62)
+    let chest = emberclaw.v3(0.0, 0.70, 0.18)
+    let high = emberclaw.v3(0.0, 0.98, 0.62)
+    let lowered = emberclaw.v5_haunch.body_point(rump)
+    assert lowered.y < rump.y - 0.080 && lowered.y > rump.y - 0.095
+    assert near(emberclaw.v5_haunch.body_point(chest).y, chest.y, 1.0e-6)
+    assert near(emberclaw.v5_haunch.body_point(high).y, high.y, 1.0e-6)
+}
+
+test "hind legs splay and flex in opposite knee and hock directions; planted claws stay fixed" {
+    let thigh = emberclaw.v3(0.34, 0.66, -0.50)
+    let knee = emberclaw.v3(0.32, 0.35, -0.54)
+    let hock = emberclaw.v3(0.30, 0.15, -0.60)
+    let toe = emberclaw.v3(0.34, 0.025, -0.71)
+    let moved_thigh = emberclaw.v5_haunch.leg_point(thigh, 1.0)
+    let moved_knee = emberclaw.v5_haunch.leg_point(knee, 1.0)
+    let moved_hock = emberclaw.v5_haunch.leg_point(hock, 1.0)
+    let moved_toe = emberclaw.v5_haunch.leg_point(toe, 1.0)
+    assert moved_thigh.x > thigh.x
+    assert moved_thigh.y < thigh.y - 0.055
+    assert moved_knee.z > knee.z + 0.025
+    assert moved_hock.z < hock.z - 0.018
+    assert near(moved_toe.x, toe.x, 1.0e-7)
+    assert near(moved_toe.y, toe.y, 1.0e-7)
+    assert near(moved_toe.z, toe.z, 1.0e-7)
+    let left = emberclaw.v5_haunch.leg_point(emberclaw.v3(-0.34, 0.66, -0.50), -1.0)
+    assert left.x < -0.34
+}
+
+test "tail root and flank membrane attach smoothly while distal wing and fixed head stay still" {
+    let root = emberclaw.v3(0.12, 0.70, -0.60)
+    let distal = emberclaw.v3(0.82, 0.70, -1.20)
+    let flank = emberclaw.v3(0.30, 0.62, -0.20)
+    assert emberclaw.v5_haunch.tail_point(root).y < root.y
+    assert near(emberclaw.v5_haunch.flank_point(distal).y, distal.y, 1.0e-6)
+    assert emberclaw.v5_haunch.flank_point(flank).y < flank.y
+    assert emberclaw.v5_haunch.point(root, .Fixed).x == root.x
+}
+
+test "OBJ stage retains exact UV and face records and fixed head and claw vertices" {
+    let input = "o leg_r\ng leg_r\nv 0.300000 0.660000 -0.500000\nvn 0 1 0\nf 1//1 1//1 1//1\no leg_claws_r\ng leg_claws_r\nv 0.340000 0.025000 -0.710000\nvn 0 1 0\nvt 0.2 0.4\nf 2/1/2 2/1/2 2/1/2\no head\ng head\nv 0.1 1.0 0.8\nvn 0 1 0\nf 3//3 3//3 3//3\n"
+    let src = std.bytes.of_str(input)
+    let result = emberclaw.v5_haunch.adapt_obj(src.view_of())
+    let out = result.to_str() ?? ""
+    assert emberclaw.v5_haunch.topology_preserved(src.view_of(), result.view_of())
+    assert out.contains("vt 0.2 0.4")
+    assert out.contains("v 0.34 0.025 -0.71")
+    assert out.contains("v 0.1 1.0 0.8")
+}

@@ -1,0 +1,357 @@
+/// Emberclaw family turnaround. Blood authoring + Baku dev-145, one unchanged
+/// imported mesh per invocation; only the camera angle changes.
+///
+/// Required family layout: <family>/emberclaw.obj and <family>/body.obj.
+/// `family` is an arbitrary directory, not a version enum. Optional `hero`,
+/// `body`, `angle`, `out`, `clay`, `fit`, `height_m`, `width`, `height`, `spp`.
+///
+/// Angles: front, front_left, front_right, left, right, back,
+/// back_left, back_right, overhead, hero. The creature faces Baku -Y.
+namespace draconarium.studies.baku.turnaround
+
+priv const DEFAULT_FAMILY: str = "/tmp/opencode/draco-v4-final"
+
+priv fn lower_has(s: str, lower: str, title: str) -> bool {
+    s.contains(lower) || s.contains(title)
+}
+
+priv fn belly_body(name: str) -> bool {
+    name == "body" || name == "Body" || name.starts_with("body.") || name.starts_with("body ")
+        || name == "torso" || name.starts_with("torso.") || name.starts_with("torso ")
+        || name == "neck" || name.starts_with("neck.") || name.starts_with("neck ")
+}
+
+priv fn clay_mat(s: baku.Scene, name: str, color: [f32; 3], rough: f32) -> baku.Mat needs { baku.Baku } fails { baku.BaError } {
+    s.material(name, baku.Pbr {
+        base_color: color,
+        roughness: rough,
+        metallic: 0.0,
+        ior: 1.46,
+        specular: 0.38,
+        coat: 0.04,
+        coat_roughness: 0.42,
+    })?
+}
+
+priv fn dress_clay(o: baku.Obj, clay: baku.Mat, jade: baku.Mat, black: baku.Mat, ivory: baku.Mat) needs { baku.Baku } fails { baku.BaError } {
+    let name = o.name()?
+    let slots = o.material_slots()?
+    if slots.len() == 0 {
+        let m = if lower_has(name, "pupil", "Pupil") { black }
+            else if lower_has(name, "iris", "Iris") || lower_has(name, "eye", "Eye") { jade }
+            else if lower_has(name, "horn", "Horn") || lower_has(name, "claw", "Claw")
+                || lower_has(name, "talon", "Talon") || lower_has(name, "tooth", "Tooth")
+                || lower_has(name, "teeth", "Teeth") || lower_has(name, "nail", "Nail") { ivory }
+            else { clay }
+        let _ = o.mat(m)?
+        return
+    }
+    for i in 0..slots.len() {
+        let slot = slots.get_cloned(i) ?? .None
+        let tag = match slot {
+            .Some(m) => "${name} ${m.name()?}",
+            .None => name.clone(),
+        }
+        let chosen = if lower_has(tag, "pupil", "Pupil") { black }
+            else if lower_has(tag, "iris", "Iris") || lower_has(tag, "eye", "Eye") { jade }
+            else if lower_has(tag, "horn", "Horn") || lower_has(tag, "claw", "Claw")
+                || lower_has(tag, "talon", "Talon") || lower_has(tag, "tooth", "Tooth")
+                || lower_has(tag, "teeth", "Teeth") || lower_has(tag, "nail", "Nail") { ivory }
+            else { clay }
+        let _ = o.set_material_slot(i.to_u32(), chosen)?
+    }
+}
+
+priv fn add_floor(s: baku.Scene, mat: baku.Mat) needs { baku.Baku } fails { baku.BaError } {
+    let xyz: [f32; 12] = [-500.0, -500.0, -0.015, 500.0, -500.0, -0.015, 500.0, 500.0, -0.015, -500.0, 500.0, -0.015]
+    let idx: [u32; 6] = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+    let floor = s.mesh("Continuous Studio Floor", xyz, idx)?
+    let _ = floor.mat(mat)?
+}
+
+priv fn add_backdrop(s: baku.Scene, mat: baku.Mat) needs { baku.Baku } fails { baku.BaError } {
+    // One 360-degree cyc profile (floor cove + tall wall), so every camera
+    // sees the same unbroken studio and no rectangular panel edges.
+    let segments: u64 = 96
+    let radii: [f32; 4] = [496.0, 498.0, 500.0, 500.0]
+    let heights: [f32; 4] = [-0.015, 0.65, 2.8, 200.0]
+    let xyz: Vec<f32> = []
+    for ring in 0..4 {
+        for i in 0..segments {
+            let a = i.to_f32() * (6.2831853 / segments.to_f32())
+            xyz.push(radii[ring] * std.f32.cos(a))
+            xyz.push(radii[ring] * std.f32.sin(a))
+            xyz.push(heights[ring])
+        }
+    }
+    let idx: Vec<u32> = []
+    for ring in 0..3 {
+        for i in 0..segments {
+            let next = (i + 1) % segments
+            let lo = (ring * segments + i).to_u32()
+            let lo_next = (ring * segments + next).to_u32()
+            let hi = ((ring + 1) * segments + i).to_u32()
+            let hi_next = ((ring + 1) * segments + next).to_u32()
+            idx.push(lo)
+            idx.push(hi_next)
+            idx.push(lo_next)
+            idx.push(lo)
+            idx.push(hi)
+            idx.push(hi_next)
+        }
+    }
+    let sweep = s.mesh("Continuous 360 Studio Sweep", xyz.view_of(), idx.view_of())?
+    let _ = sweep.smooth(80.0)?.mat(mat)?
+}
+
+priv fn lamp(s: baku.Scene, pos: [f32; 3], aim: [f32; 3], watts: f32, size: f32, color: [f32; 3]) needs { baku.Baku } fails { baku.BaError } {
+    let l = s.light(baku.area(watts, size)
+        .at(pos[0], pos[1], pos[2])
+        .look_at(aim[0], aim[1], aim[2])
+        .color(color[0], color[1], color[2]))?
+    let _ = l.hide_from_camera()?
+}
+
+/// Convert an OBJ-space point (x, y-up, +z-forward) into Baku coordinates.
+priv fn obj_to_baku_point(p: [f32; 3]) -> [f32; 3] {
+    [p[0], -p[2], p[1]]
+}
+
+priv fn obj_to_baku_direction(p: [f32; 3]) -> [f32; 3] {
+    [p[0], -p[2], p[1]]
+}
+
+priv fn unit3(v: [f32; 3]) -> [f32; 3] {
+    let n = std.f32.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+    [v[0] / n, v[1] / n, v[2] / n]
+}
+
+priv fn render_angle(s: baku.Scene, angle: str, out: str, width: u32, height: u32, spp: u32, move device: str, target: [f32; 3]) needs { baku.Baku } fails { baku.BaError } {
+    let eye_review = angle == "eye_front" || angle == "eye_profile_r"
+        || angle == "eye_profile_l" || angle == "eye_front_three_quarter"
+        || angle == "eye_hero"
+    if eye_review {
+        let cam = if angle == "eye_hero" {
+            let eye_obj: [f32; 3] = [4.10, 0.87, 2.08]
+            let aim_obj: [f32; 3] = [0.0, 0.758, -0.325]
+            let eye = obj_to_baku_point(eye_obj)
+            let aim = obj_to_baku_point(aim_obj)
+            baku.camera(45.0).at(eye[0], eye[1], eye[2]).look_at(aim[0], aim[1], aim[2])
+        } else {
+            let right: [f32; 3] = [0.28509003, 1.13106496, 0.85168773]
+            let left: [f32; 3] = [0.03347230, 1.18595609, 1.12865476]
+            let gaze = unit3([0.713983, -0.170518, 0.679082])
+            let mid: [f32; 3] = [
+                (right[0] + left[0]) * 0.5 + gaze[0] * 0.065,
+                (right[1] + left[1]) * 0.5 + gaze[1] * 0.065 - 0.10,
+                (right[2] + left[2]) * 0.5 + gaze[2] * 0.065,
+            ]
+            let lateral = unit3([right[0] - left[0], right[1] - left[1], right[2] - left[2]])
+            let direction = if angle == "eye_profile_r" { lateral }
+                else if angle == "eye_profile_l" { [-lateral[0], -lateral[1], -lateral[2]] }
+                else if angle == "eye_front_three_quarter" {
+                    unit3([gaze[0] + lateral[0] * 0.62, gaze[1] + lateral[1] * 0.62, gaze[2] + lateral[2] * 0.62])
+                }
+                else { gaze }
+            let target_obj = mid
+            let aim = obj_to_baku_point(target_obj)
+            let offset = obj_to_baku_direction(direction)
+            let eye = [aim[0] + offset[0] * 3.10, aim[1] + offset[1] * 3.10, aim[2] + offset[2] * 3.10]
+            baku.camera(55.0).at(eye[0], eye[1], eye[2]).look_at(aim[0], aim[1], aim[2])
+        }
+        s.shot(baku.Shot { frame: 0u32, name: "Eye frame ${angle}", camera: cam })?
+        s.camera_ex(baku.CameraEx { sensor_fit: 2u32, sensor_x_mm: 36.0, sensor_y_mm: 24.0 })?
+        s.color_config(baku.ColorConfig { view_transform: "AgX", look: "", exposure: 0.0, gamma: 1.0 })?
+        s.render_settings(baku.RenderSettings {
+            max_bounces: 6, diffuse_bounces: 3, glossy_bounces: 3,
+            transmission_bounces: 2, clamp_indirect: 4.0, adaptive_threshold: 0.02,
+        })?
+        s.render(baku.Film {
+            width, height, samples: spp, device, engine: "CYCLES",
+            shutter: 0.0, denoise: true,
+        }, out, 0u32)?
+        return
+    }
+    let review = angle == "review_profile" || angle == "review_rear_three_quarter"
+        || angle == "review_rear" || angle == "review_front" || angle == "review_front_three_quarter"
+    if review {
+        // These are all authored in OBJ space then converted together, so
+        // positions and view directions use the same Y-up -> Baku Z-up mapping.
+        let aim_obj: [f32; 3] = [0.0, 1.02, 0.78]
+        let offset_obj: [f32; 3] = if angle == "review_profile" { [3.4, 0.0, 0.12] }
+            else if angle == "review_rear_three_quarter" { [2.8, 0.0, -1.0] }
+            else if angle == "review_rear" { [0.0, 0.0, -2.8] }
+            else if angle == "review_front" { [2.8, 0.0, 1.8] }
+            else { [2.8, 0.0, 0.9] }
+        let aim = obj_to_baku_point(aim_obj)
+        let offset = obj_to_baku_point(offset_obj)
+        let cam = baku.camera(55.0)
+            .at(aim[0] + offset[0], aim[1] + offset[1], aim[2] + offset[2])
+            .look_at(aim[0], aim[1], aim[2])
+        s.shot(baku.Shot { frame: 0u32, name: "Integrated head-neck ${angle}", camera: cam })?
+        s.camera_ex(baku.CameraEx { sensor_fit: 2u32, sensor_x_mm: 36.0, sensor_y_mm: 24.0 })?
+        s.color_config(baku.ColorConfig { view_transform: "AgX", look: "", exposure: 0.0, gamma: 1.0 })?
+        s.render_settings(baku.RenderSettings {
+            max_bounces: 6, diffuse_bounces: 3, glossy_bounces: 3,
+            transmission_bounces: 2, clamp_indirect: 4.0, adaptive_threshold: 0.02,
+        })?
+        s.render(baku.Film {
+            width, height, samples: spp, device, engine: "CYCLES",
+            shutter: 0.0, denoise: true,
+        }, out, 0u32)?
+        return
+    }
+    // Camera positions are equal-radius; no per-view perspective-scale changes.
+    let az = if angle == "front" { 0.0 }
+        else if angle == "front_left" { -0.7853982 }
+        else if angle == "front_right" { 0.7853982 }
+        else if angle == "left" { -1.5707963 }
+        else if angle == "right" { 1.5707963 }
+        else if angle == "back" { 3.1415927 }
+        else if angle == "back_left" { -2.3561945 }
+        else if angle == "back_right" { 2.3561945 }
+        else if angle == "overhead" || angle == "hero" { 0.0 }
+        else {
+            baku.set_last_error("turnaround: unknown angle '${angle}'")
+            fail baku.BaError { status: baku.BA_INVALID_ARGUMENT }
+        }
+    let radius = 5.5
+    let elev = if angle == "overhead" { 1.50 } else { 0.0 }
+    let planar = std.f32.sqrt(1.0 - elev * elev)
+    let ex = if angle == "overhead" { target[0] + 0.01 }
+        else if angle == "hero" { 4.10 }
+        else { target[0] + radius * planar * std.f32.sin(az) }
+    let ey = if angle == "overhead" { target[1] - 0.01 }
+        else if angle == "hero" { -2.08 }
+        else { target[1] - radius * planar * std.f32.cos(az) }
+    let ez = if angle == "hero" { 0.87 } else { target[2] + radius * elev }
+    let tx = if angle == "hero" { 0.18 } else { target[0] }
+    let ty = if angle == "hero" { -0.25 } else { target[1] }
+    let tz = if angle == "hero" { 0.66 } else { target[2] }
+    let cam = baku.camera(45.0).at(ex, ey, ez).look_at(tx, ty, tz)
+    s.shot(baku.Shot { frame: 0u32, name: "Turnaround ${angle}", camera: cam })?
+    s.camera_ex(baku.CameraEx { sensor_fit: 2u32, sensor_x_mm: 36.0, sensor_y_mm: 24.0 })?
+    s.color_config(baku.ColorConfig { view_transform: "AgX", look: "", exposure: 0.0, gamma: 1.0 })?
+    s.render_settings(baku.RenderSettings {
+        max_bounces: 6,
+        diffuse_bounces: 3,
+        glossy_bounces: 3,
+        transmission_bounces: 2,
+        clamp_indirect: 4.0,
+        adaptive_threshold: 0.02,
+    })?
+    s.render(baku.Film {
+        width, height, samples: spp, device, engine: "CYCLES",
+        shutter: 0.0, denoise: true,
+    }, out, 0u32)?
+}
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    let family = baku.arg_str("family", DEFAULT_FAMILY)
+    let hero_path = baku.arg_str("hero", "${family}/emberclaw.obj")
+    let body_path = baku.arg_str("body", "${family}/body.obj")
+    let angle = baku.arg_str("angle", "front")
+    let out = baku.arg_str("out", "renders/hito-3/baku/v5/${angle}.png")
+    let width = baku.arg_u32("width", 960u32)
+    let height = baku.arg_u32("height", 540u32)
+    let spp = baku.arg_u32("spp", 32u32)
+    let device = baku.arg_str("device", "CPU")
+    let clay_mode = baku.arg_bool("clay", false)
+    let no_lids = baku.arg_bool("no_lids", false)
+    let fit = baku.arg_bool("fit", false)
+    let height_m = baku.arg_f32("height_m", 1.70)
+
+    let _fixed = s.import_asset(hero_path)?
+    let before = s.scene_objects()?
+    let _body = s.import_asset(body_path)?
+    let all = s.scene_objects()?
+    let objects: Vec<baku.Obj> = []
+    for o in all {
+        let old = false
+        for prior in before {
+            if prior.id == o.id { old = true }
+        }
+        if old && belly_body(o.name()?) { let _ = s.object_remove(o)? }
+        else { objects.push(o) }
+    }
+
+    if no_lids {
+        let kept: Vec<baku.Obj> = []
+        for o in objects {
+            let name = o.name()?
+            if name == "eyelids" || name.starts_with("eyelids.") {
+                let _ = s.object_remove(o)?
+            } else {
+                kept.push(o)
+            }
+        }
+        objects = kept
+    }
+
+    if fit && objects.len() > 0 {
+        let first = objects[0].bounds()?
+        let mn: [f32; 3] = first.min
+        let mx: [f32; 3] = first.max
+        for o in objects {
+            let b = o.bounds()?
+            for k in 0..3 {
+                if b.min[k] < mn[k] { mn[k] = b.min[k] }
+                if b.max[k] > mx[k] { mx[k] = b.max[k] }
+            }
+        }
+        let size_z = mx[2] - mn[2]
+        if size_z > 0.000001 {
+            let scale = height_m / size_z
+            let cx = (mn[0] + mx[0]) * 0.5
+            let cy = (mn[1] + mx[1]) * 0.5
+            for o in objects {
+                let _ = o.scale_uniform(scale)?
+                let _ = o.move_by(-cx * scale, -cy * scale, -mn[2] * scale)?
+            }
+        }
+    }
+    let b0 = objects[0].bounds()?
+    let mn0: [f32; 3] = b0.min
+    let mx0: [f32; 3] = b0.max
+    let lo: [f32; 3] = mn0
+    let hi: [f32; 3] = mx0
+    for o in objects {
+        let b = o.bounds()?
+        for k in 0..3 {
+            if b.min[k] < lo[k] { lo[k] = b.min[k] }
+            if b.max[k] > hi[k] { hi[k] = b.max[k] }
+        }
+    }
+    let target: [f32; 3] = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, lo[2] + (hi[2] - lo[2]) * 0.51]
+    let studio = clay_mat(s, "Turnaround Studio", baku.srgb(0.075, 0.085, 0.10), 0.92)?
+    add_floor(s, studio)?
+    add_backdrop(s, studio)?
+    if clay_mode {
+        let clay = clay_mat(s, "Neutral Clay", baku.srgb(0.67, 0.66, 0.64), 0.82)?
+        let jade = s.material("Jade Iris", baku.Pbr {
+            base_color: baku.srgb(115.0 / 255.0, 202.0 / 255.0, 159.0 / 255.0),
+            roughness: 0.30, metallic: 0.0, ior: 1.42, specular: 0.5,
+            coat: 0.28, coat_roughness: 0.15,
+        })?
+        let black = s.material("Glossy Black Pupil", baku.Pbr {
+            base_color: [0.006, 0.005, 0.005], roughness: 0.065,
+            metallic: 0.0, ior: 1.58, specular: 0.5, coat: 1.0, coat_roughness: 0.055,
+        })?
+        let ivory = clay_mat(s, "Warm Ivory", baku.srgb(0.90, 0.84, 0.70), 0.42)?
+        for o in objects { dress_clay(o, clay, jade, black, ivory)? }
+    } else {
+        let palette = draconarium.studies.baku.copper.apply(s, objects)?
+        draconarium.studies.baku.copper.add_eye_lights(s)?
+        let _ = palette
+    }
+
+    // Broad, soft, camera-hidden lamps surround the entire family; views do not
+    // reveal a cyc edge or panel. Floor remains the only visible studio surface.
+    lamp(s, [3.2, -3.8, 4.0], target, 520.0, 3.0, [1.0, 0.88, 0.74])?
+    lamp(s, [-3.8, -2.8, 2.8], target, 430.0, 3.8, [0.72, 0.83, 1.0])?
+    lamp(s, [3.8, 3.0, 3.5], target, 650.0, 3.0, [0.78, 0.86, 1.0])?
+    lamp(s, [-3.5, 3.2, 2.5], target, 400.0, 3.5, [1.0, 0.72, 0.52])?
+    s.sky(0.018, 0.020, 0.025)?
+    render_angle(s, angle, out, width, height, spp, move device, target)?
+    s.lint()?
+}

@@ -1,0 +1,147 @@
+/// Isolated eye/lid pass over the integrated I family. All non-ocular records
+/// are copied byte-for-byte; current I eye transforms are undone before refit.
+namespace emberclaw.v5_eye_entry
+
+priv fn skip_ws(data: [u8], i_in: u64, end: u64) -> u64 {
+    let i = i_in
+    while i < end && (data[i] == 32u8 || data[i] == 9u8) { i += 1 }
+    i
+}
+
+priv fn token_end(data: [u8], i_in: u64, end: u64) -> u64 {
+    let i = i_in
+    while i < end && data[i] != 32u8 && data[i] != 9u8 { i += 1 }
+    i
+}
+
+priv fn number(data: [u8], start: u64, end: u64) -> f32 {
+    (std.num.parse_f64(std.text.from_utf8_slice(data[start..end]) ?? "") ?? 0.0).to_f32()
+}
+
+priv fn triple(data: [u8], start: u64, end: u64) -> emberclaw.V3 {
+    let a = skip_ws(data, start, end)
+    let b = token_end(data, a, end)
+    let c = skip_ws(data, b, end)
+    let d = token_end(data, c, end)
+    let e = skip_ws(data, d, end)
+    let f = token_end(data, e, end)
+    emberclaw.v3(number(data, a, b), number(data, c, d), number(data, e, f))
+}
+
+priv fn side_for_group(name: str) -> f32 {
+    if name.ends_with("_r") || name == "pupil_r" { 1.0 } else { -1.0 }
+}
+
+priv fn ocular_group(name: str) -> bool {
+    name == "eye_iris_r" || name == "eye_iris_l"
+        || name == "pupil_r" || name == "pupil_l" || name == "eyelids"
+}
+
+priv fn transform_parts(source: [u8]) -> (Vec<u8>, u64, u64, u64) {
+    let out = std.bytes.Bytes.with_capacity(source.len)
+    let active = ""
+    let lid_vertex_i = 0u64
+    let lid_normal_i = 0u64
+    let eye_vertices = 0u64
+    let lid_vertices = 0u64
+    let lid_normals = 0u64
+    let i = 0u64
+    while i < source.len {
+        let start = i
+        while i < source.len && source[i] != 10u8 { i += 1 }
+        if i < source.len { i += 1 }
+        let end = if i > start && source[i - 1u64] == 10u8 { i - 1u64 } else { i }
+        let cr_end = if end > start && source[end - 1u64] == 13u8 { end - 1u64 } else { end }
+        let line = source[start..i]
+        let is_obj = cr_end - start >= 2u64
+            && source[start] == 111u8 && source[start + 1u64] == 32u8
+        if is_obj {
+            let a = skip_ws(source, start + 2u64, cr_end)
+            active = std.text.from_utf8_slice(source[a..cr_end]) ?? ""
+            lid_vertex_i = 0u64
+            lid_normal_i = 0u64
+            out.push_bytes(line)
+        } else if ocular_group(active) && cr_end - start >= 2u64
+            && source[start] == 118u8 && source[start + 1u64] == 32u8 {
+            let p = triple(source, start + 2u64, cr_end)
+            let side = if active == "eyelids" {
+                let chosen = emberclaw.v5_head.eye_lid_side_for_index(lid_vertex_i)
+                lid_vertex_i += 1u64
+                lid_vertices += 1u64
+                chosen
+            } else {
+                eye_vertices += 1u64
+                side_for_group(active)
+            }
+            let source_point = emberclaw.v5_head.eye_assembly_source_point(p, side)
+            let q = if active == "eyelids" {
+                emberclaw.v5_head.eye_lid_assembly_point(source_point, side)
+            } else {
+                emberclaw.v5_head.eye_soft_assembly_point(source_point, side)
+            }
+            out.push_str("v ${q.x} ${q.y} ${q.z}\n")
+        } else if ocular_group(active) && cr_end - start >= 3u64
+            && source[start] == 118u8 && source[start + 1u64] == 110u8
+            && source[start + 2u64] == 32u8 {
+            let n = triple(source, start + 3u64, cr_end)
+            let side = if active == "eyelids" {
+                let chosen = emberclaw.v5_head.eye_lid_side_for_index(lid_normal_i)
+                lid_normal_i += 1u64
+                lid_normals += 1u64
+                chosen
+            } else { side_for_group(active) }
+            let source_normal = emberclaw.v5_head.eye_assembly_source_normal(n, side)
+            let q = if active == "eyelids" {
+                emberclaw.v5_head.eye_lid_assembly_normal(source_normal, side)
+            } else {
+                emberclaw.v5_head.eye_soft_assembly_normal(source_normal, side)
+            }
+            out.push_str("vn ${q.x} ${q.y} ${q.z}\n")
+        } else {
+            out.push_bytes(line)
+        }
+    }
+    (std.bytes.Bytes.into_vec(move out), eye_vertices, lid_vertices, lid_normals)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 3u64 {
+            std.sys.Stdio.eprintln("usage: blood run emberclaw.v5_eye_entry.main -- I/body.obj I/emberclaw.obj OUTPUT_DIR")
+            return 2u8
+        }
+        let body: Vec<u8> = try { std.sys.Fs.read(args[0])? } catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("eye variant: cannot read I body.obj"); return 1u8 }
+        }
+        let parts: Vec<u8> = try { std.sys.Fs.read(args[1])? } catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("eye variant: cannot read I emberclaw.obj"); return 1u8 }
+        }
+        let transformed = transform_parts(parts.view_of())
+        if transformed.1 != 7432u64 || transformed.2 != 1058u64 || transformed.3 != 1058u64 {
+            std.sys.Stdio.eprintln("eye variant: expected I eye groups (eye vertices=${transformed.1}, lids=${transformed.2}/${transformed.3})")
+            return 1u8
+        }
+        let made: bool = try { std.sys.Fs.make_dir_all(args[2])?; true } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !made {
+            std.sys.Stdio.eprintln("eye variant: cannot create ${args[2]}")
+            return 1u8
+        }
+        let body_out = std.path.join(args[2], "body.obj")
+        let parts_out = std.path.join(args[2], "emberclaw.obj")
+        let body_ok: bool = try { std.sys.Fs.write_atomic(body_out, body.view_of())?; true } catch {
+            std.sys.IoError { .. } => false
+        }
+        let parts_ok: bool = try { std.sys.Fs.write_atomic(parts_out, transformed.0.view_of())?; true } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !body_ok || !parts_ok {
+            std.sys.Stdio.eprintln("eye variant: failed to write output family")
+            return 1u8
+        }
+        std.sys.Stdio.write_out("wrote isolated I eye variant: ${transformed.1} globe/iris vertices and ${transformed.2} lid vertices refit\n") catch { e => { let _ = e } }
+        0u8
+    }
+}

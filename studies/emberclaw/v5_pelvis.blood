@@ -1,0 +1,157 @@
+/// Reptilian pelvis pass: the two round "gluteal" thigh domes become thighs
+/// whose posterior end tapers and fuses into a broad tail base (caudofemoral
+/// mass). Applies one position-only field to leg_r/leg_l and tail_0..tail_1, so
+/// shared seams stay welded; faces, UVs, group order and every other group are
+/// copied verbatim.
+namespace emberclaw.v5_pelvis
+
+@inline
+priv fn smooth(a: f32, b: f32, x: f32) -> f32 {
+    let t = std.num.clamp<f32>((x - a) / (b - a), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+@derive(Copy, Eq)
+pub enum Region { LegRight, LegLeft, Tail, Fixed }
+
+pub fn resolve_region(name: str) -> Region {
+    if name == "leg_r" { .LegRight }
+    else if name == "leg_l" { .LegLeft }
+    else if name == "tail_0" || name == "tail_1" { .Tail }
+    else { .Fixed }
+}
+
+/// 1 over the tail base, easing to 0 by the tail_1/tail_2 joint region.
+pub fn base_weight(z: f32) -> f32 {
+    smooth(-0.26, -0.56, z) * (1.0 - smooth(-0.64, -0.98, z))
+}
+
+/// Thigh: lower and narrow the rear dome and pull its lateral skin toward the
+/// tail so it reads as a muscle ridge instead of a round cheek.
+pub fn thigh_point(p: emberclaw.V3, side: f32) -> emberclaw.V3 {
+    let post = smooth(-0.26, -0.54, p.z)
+    let top = smooth(0.56, 0.78, p.y)
+    let flank = smooth(0.54, 0.70, p.y) * smooth(0.14, 0.30, std.f32.abs(p.x))
+    let dy = -0.085 * post * top
+    let dx = -side * 0.060 * post * flank
+    let dz = -0.035 * post * flank
+    emberclaw.v3(p.x + dx, p.y + dy, p.z + dz)
+}
+
+/// Tail base: wider, particularly low and lateral where the thigh blends in.
+pub fn tail_point(p: emberclaw.V3) -> emberclaw.V3 {
+    let g = base_weight(p.z)
+    let low = 1.0 - 0.45 * smooth(0.62, 0.82, p.y)
+    let widen = 1.0 + 0.30 * g * low
+    emberclaw.v3(p.x * widen, p.y - 0.022 * g * smooth(0.55, 0.40, p.y), p.z)
+}
+
+pub fn point(p: emberclaw.V3, kind: Region) -> emberclaw.V3 {
+    match kind {
+        .LegRight => thigh_point(p, 1.0),
+        .LegLeft => thigh_point(p, -1.0),
+        .Tail => tail_point(p),
+        .Fixed => p,
+    }
+}
+
+pub fn normal(n: emberclaw.V3, p: emberclaw.V3, kind: Region) -> emberclaw.V3 {
+    let e = 0.001f32
+    let px = point(p.add(emberclaw.v3(e, 0.0, 0.0)), kind)
+    let mx = point(p.sub(emberclaw.v3(e, 0.0, 0.0)), kind)
+    let py = point(p.add(emberclaw.v3(0.0, e, 0.0)), kind)
+    let my = point(p.sub(emberclaw.v3(0.0, e, 0.0)), kind)
+    let pz = point(p.add(emberclaw.v3(0.0, 0.0, e)), kind)
+    let mz = point(p.sub(emberclaw.v3(0.0, 0.0, e)), kind)
+    let jx = px.sub(mx).mul(0.5 / e)
+    let jy = py.sub(my).mul(0.5 / e)
+    let jz = pz.sub(mz).mul(0.5 / e)
+    let det = jx.dot(jy.cross(jz))
+    if std.f32.abs(det) < 1.0e-5 { return n.unit() }
+    jy.cross(jz).mul(n.x).add(jz.cross(jx).mul(n.y)).add(jx.cross(jy).mul(n.z))
+        .mul(1.0 / det).unit()
+}
+
+priv fn skip_ws(data: [u8], i_in: u64, end: u64) -> u64 {
+    let i = i_in
+    while i < end && (data[i] == 32u8 || data[i] == 9u8) { i += 1 }
+    i
+}
+
+priv fn token_end(data: [u8], i_in: u64, end: u64) -> u64 {
+    let i = i_in
+    while i < end && data[i] != 32u8 && data[i] != 9u8 { i += 1 }
+    i
+}
+
+priv fn number(data: [u8], start: u64, end: u64) -> f32 {
+    let parsed = std.num.parse_f64(std.text.from_utf8_slice(data[start..end]) ?? "0") ?? 0.0
+    parsed.to_f32()
+}
+
+priv fn triple(data: [u8], start: u64, end: u64) -> emberclaw.V3 {
+    let a = skip_ws(data, start, end)
+    let b = token_end(data, a, end)
+    let c = skip_ws(data, b, end)
+    let d = token_end(data, c, end)
+    let e = skip_ws(data, d, end)
+    let f = token_end(data, e, end)
+    emberclaw.v3(number(data, a, b), number(data, c, d), number(data, e, f))
+}
+
+priv fn line_name(data: [u8], start: u64, end: u64, prefix_len: u64) -> str {
+    let a = skip_ws(data, start + prefix_len, end)
+    std.text.from_utf8_slice(data[a..end]) ?? ""
+}
+
+priv fn copy_line(mut out: std.bytes.Bytes, source: [u8], start: u64, end: u64, had_nl: bool) {
+    out.push_bytes(source[start..end])
+    if had_nl { out.push_byte(10u8) }
+}
+
+pub fn adapt_obj(source: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(source.len)
+    let active: str = ""
+    let obj_positions: Vec<emberclaw.V3> = Vec.new<emberclaw.V3>()
+    let normal_index = 0u64
+    let i = 0u64
+    while i < source.len {
+        let start = i
+        while i < source.len && source[i] != 10u8 { i += 1 }
+        let end = i
+        let had_nl = i < source.len
+        if had_nl { i += 1 }
+        let cr_end = if end > start && source[end - 1u64] == 13u8 { end - 1u64 } else { end }
+        let len = cr_end - start
+        if len >= 2u64 && source[start] == 111u8 && source[start + 1u64] == 32u8 {
+            active = line_name(source, start, cr_end, 2u64)
+            obj_positions.clear()
+            normal_index = 0u64
+            copy_line(mut out, source, start, end, had_nl)
+        } else if len >= 2u64 && source[start] == 118u8 && source[start + 1u64] == 32u8 {
+            let kind = resolve_region(active)
+            if kind == .Fixed {
+                copy_line(mut out, source, start, end, had_nl)
+            } else {
+                let original = triple(source, start + 2u64, cr_end)
+                obj_positions.push(original)
+                let p = point(original, kind)
+                out.push_str("v ${p.x} ${p.y} ${p.z}")
+                if had_nl { out.push_byte(10u8) }
+            }
+        } else if len >= 3u64 && source[start] == 118u8 && source[start + 1u64] == 110u8
+            && source[start + 2u64] == 32u8 && resolve_region(active) != .Fixed {
+            let kind = resolve_region(active)
+            let sample = if normal_index < obj_positions.len() {
+                obj_positions[normal_index]
+            } else { emberclaw.v3(0.0, 0.6, -0.6) }
+            normal_index += 1u64
+            let n = normal(triple(source, start + 3u64, cr_end), sample, kind)
+            out.push_str("vn ${n.x} ${n.y} ${n.z}")
+            if had_nl { out.push_byte(10u8) }
+        } else {
+            copy_line(mut out, source, start, end, had_nl)
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

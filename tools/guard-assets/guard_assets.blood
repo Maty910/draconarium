@@ -1,0 +1,329 @@
+namespace guard_assets
+
+const PLUGIN_VIDEO: str = "opencode-plugin/draco-familiar/gui-experimental/assets/guardia.mp4"
+const WEB_VIDEO: str = "../blood-web/examples/draconarium/assets/img/emberclaw-guard.mp4"
+const PLUGIN_POSTER: str = "opencode-plugin/draco-familiar/gui-experimental/assets/poster.png"
+const WEB_POSTER: str = "../blood-web/examples/draconarium/assets/img/wyvern-poster.webp"
+const APPROVED_POSTER_SHA256: str = "6add155440d7b39bc6fd8993a523a9a19d9014b211d115dc017f375eb65bf475"
+
+pub fn probe_is_valid(output: str) -> bool {
+    output.contains("codec_name=h264") &&
+    output.contains("codec_type=video") &&
+    output.contains("avg_frame_rate=30/1") &&
+    output.contains("nb_frames=360") &&
+    output.contains("duration=12.000000") &&
+    !output.contains("codec_type=audio")
+}
+
+fn fail_message(message: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("guard-assets: $message")
+}
+
+fn usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("guard-assets — validar y distribuir el render local de Guardia\n\nUso:\n  blood run tools/guard-assets/guard_assets.blood -- --check --root <draconarium> [--poster <poster.png>]\n  blood run tools/guard-assets/guard_assets.blood -- --publish --root <draconarium> --source <render.mp4> [--poster <poster.png>]\n\n--check compara destinos sin reemplazarlos. --publish es local, explícito e idempotente.\nEl MP4 debe ser H.264, silencioso, 12 s, 30 fps y 360 frames. El PNG opcional debe\ncoincidir con el SHA-256 aprobado por verify.mjs; FFmpeg necesita libwebp.\nEjemplo:\n  --publish --root . --source renders/hito-3/baku/guardia-v4-silent.mp4 --poster renders/hito-3/baku/copper-v4-fine.png\n")?
+}
+
+fn run(program: str, move args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let command = std.sys.Command {
+        program: program.clone(),
+        args: args,
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0,
+    }
+    std.sys.Process.run(command)?
+}
+
+fn root_path(root: str, relative: str) -> str {
+    if root.ends_with("/") { "$root$relative" } else { "$root/$relative" }
+}
+
+fn read_probe(source: str) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let args = Vec.new()
+    args.push("-v")
+    args.push("error")
+    args.push("-show_entries")
+    args.push("stream=codec_name,codec_type,avg_frame_rate,nb_frames,duration")
+    args.push("-show_entries")
+    args.push("format=duration")
+    args.push("-of")
+    args.push("default=noprint_wrappers=1")
+    args.push(source.clone())
+    let result = run("ffprobe", move args)?
+    result.stdout
+}
+
+fn same_file(a: str, b: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read(a)? == std.sys.Fs.read(b)?
+}
+
+fn directory_available(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _entries = std.sys.Fs.list(path)?
+    true
+}
+
+fn approved_poster(path: str) -> bool needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let args = Vec.new()
+    args.push(path.clone())
+    run("sha256sum", move args)?.stdout.starts_with(APPROVED_POSTER_SHA256)
+}
+
+fn make_webp(png: str) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let temp_args = Vec.new()
+    temp_args.push("-p")
+    temp_args.push("/tmp/opencode")
+    temp_args.push(".guard-assets-poster.XXXXXX")
+    let temp = run("mktemp", move temp_args)?.stdout.trim()
+    let args = Vec.new()
+    args.push("-v")
+    args.push("error")
+    args.push("-y")
+    args.push("-i")
+    args.push(png.clone())
+    args.push("-frames:v")
+    args.push("1")
+    args.push("-c:v")
+    args.push("libwebp")
+    args.push("-q:v")
+    args.push("90")
+    args.push("-compression_level")
+    args.push("6")
+    args.push("-preset")
+    args.push("picture")
+    args.push("-f")
+    args.push("webp")
+    args.push(temp.clone())
+    run("ffmpeg", move args)?
+    temp
+}
+
+fn is_webp(path: str) -> bool needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let args = Vec.new()
+    args.push("-v")
+    args.push("error")
+    args.push("-show_entries")
+    args.push("stream=codec_name,width,height")
+    args.push("-of")
+    args.push("default=noprint_wrappers=1")
+    args.push(path.clone())
+    let output = run("ffprobe", move args)?.stdout
+    output.contains("codec_name=webp") && output.contains("width=960") && output.contains("height=540")
+}
+
+fn remove_temp(path: str) needs { std.sys.Process } {
+    let args = Vec.new()
+    args.push("-f")
+    args.push("--")
+    args.push(path.clone())
+    let _ = run("rm", move args) catch {
+        std.sys.IoError { .. } => std.sys.Output { status: std.sys.Exit.Unknown, stdout: "", stderr: "", timed_out: false, elapsed_ms: 0 },
+        std.sys.Nonzero { .. } => std.sys.Output { status: std.sys.Exit.Unknown, stdout: "", stderr: "", timed_out: false, elapsed_ms: 0 },
+    }
+}
+
+fn check_poster(png: str, plugin_poster: str, web_poster: str) -> bool needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.sys.Nonzero } {
+    if !approved_poster(png)? { return false }
+    let temp = make_webp(png)?
+    let valid = is_webp(temp) catch {
+        std.sys.IoError { .. } => false,
+        std.sys.Nonzero { .. } => false,
+    }
+    let plugin_matches = same_file(png, plugin_poster) catch { std.sys.IoError { .. } => false }
+    let web_matches = same_file(temp, web_poster) catch { std.sys.IoError { .. } => false }
+    remove_temp(temp)
+    valid && plugin_matches && web_matches
+}
+
+fn copy_atomic(source: str, destination: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, NotFound } {
+    let parent = std.path.parent(destination)?
+    let args = Vec.new()
+    args.push("-p")
+    args.push(parent)
+    args.push(".guard-assets.XXXXXX")
+    let temp = run("mktemp", move args)?.stdout.trim()
+    let copy_args = Vec.new()
+    copy_args.push("--")
+    copy_args.push(source.clone())
+    copy_args.push(temp.clone())
+    run("cp", move copy_args)?
+    let move_args = Vec.new()
+    move_args.push("-fT")
+    move_args.push("--")
+    move_args.push(temp)
+    move_args.push(destination.clone())
+    run("mv", move move_args)?
+    ()
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 0 { usage()?; return 2 }
+        let mode = args[0]
+        if mode == "--help" { usage()?; return 0 }
+        if mode != "--check" && mode != "--publish" {
+            fail_message("se requiere --check o --publish")
+            usage()?
+            return 2
+        }
+        let root = ""
+        let source = ""
+        let poster = ""
+        for i in 1..args.len() {
+            let arg = args[i]
+            if arg == "--root" && i + 1 < args.len() { root = args[i + 1] }
+            if arg == "--source" && i + 1 < args.len() { source = args[i + 1] }
+            if arg == "--poster" && i + 1 < args.len() { poster = args[i + 1] }
+        }
+        if root.is_empty() {
+            fail_message("--root es obligatorio; no se asumen destinos reales")
+            return 2
+        }
+        let plugin = root_path(root, PLUGIN_VIDEO)
+        let web = root_path(root, WEB_VIDEO)
+        let plugin_poster = root_path(root, PLUGIN_POSTER)
+        let web_poster = root_path(root, WEB_POSTER)
+        if mode == "--check" {
+            let video_ok = same_file(plugin, web) catch { std.sys.IoError { .. } => false }
+            if !video_ok {
+                fail_message("MP4 plugin/web ausente o desincronizado")
+                return 1
+            }
+            if !poster.is_empty() {
+                let hash_ok = approved_poster(poster) catch {
+                    std.sys.IoError { .. } => false,
+                    std.sys.Nonzero { .. } => false,
+                }
+                if !hash_ok {
+                    fail_message("PNG no aprobado: SHA-256 distinto del fijado por verify.mjs")
+                    return 1
+                }
+                let poster_ok = check_poster(poster, plugin_poster, web_poster) catch {
+                    std.sys.IoError { .. } => false,
+                    std.sys.Nonzero { .. } => false,
+                }
+                if !poster_ok {
+                    fail_message("PNG plugin o WebP web ausente/distinto del PNG aprobado convertido con FFmpeg libwebp q=90")
+                    return 1
+                }
+            }
+            std.sys.Stdio.write_out("guard-assets: destinos sincronizados\n")?
+            return 0
+        }
+        if source.is_empty() {
+            fail_message("--publish requiere --source explícito")
+            return 2
+        }
+        let bytes = std.sys.Fs.read(source) catch {
+            std.sys.IoError { .. } => { fail_message("no se puede leer el MP4 fuente"); return 1 }
+        }
+        if bytes.is_empty() {
+            fail_message("el MP4 fuente está vacío")
+            return 1
+        }
+        let probe = read_probe(source) catch {
+            std.sys.IoError { .. } => { fail_message("ffprobe no pudo inspeccionar el MP4"); return 1 }
+            std.sys.Nonzero { .. } => { fail_message("ffprobe rechazó el MP4 fuente"); return 1 }
+        }
+        if !probe_is_valid(probe) {
+            fail_message("render inválido: se exige H.264, 12 s, 30 fps, 360 frames y sin audio")
+            return 1
+        }
+        let webp_temp = if poster.is_empty() { "" } else {
+            let approved = approved_poster(poster) catch {
+                std.sys.IoError { .. } => false,
+                std.sys.Nonzero { .. } => false,
+            }
+            if !approved {
+                fail_message("póster no aprobado: SHA-256 no coincide con verify.mjs")
+                return 1
+            }
+            let generated = make_webp(poster) catch {
+                std.sys.IoError { .. } => { fail_message("FFmpeg no pudo preparar WebP; se requiere libwebp"); return 1 }
+                std.sys.Nonzero { .. } => { fail_message("FFmpeg no pudo preparar WebP; se requiere libwebp"); return 1 }
+            }
+            let valid = is_webp(generated) catch {
+                std.sys.IoError { .. } => false,
+                std.sys.Nonzero { .. } => false,
+            }
+            if !valid {
+                remove_temp(generated)
+                fail_message("la conversión no produjo WebP válido de 960×540")
+                return 1
+            }
+            generated
+        }
+        let plugin_dir = std.path.parent(plugin) catch { NotFound { .. } => { fail_message("ruta destino plugin no válida"); return 1 } }
+        let web_dir = std.path.parent(web) catch { NotFound { .. } => { fail_message("ruta destino web no válida"); return 1 } }
+        let plugin_dir_ok = directory_available(plugin_dir) catch { std.sys.IoError { .. } => false }
+        let web_dir_ok = directory_available(web_dir) catch { std.sys.IoError { .. } => false }
+        let poster_dirs_ok = if poster.is_empty() { true } else {
+            let png_dir = std.path.parent(plugin_poster) catch { NotFound { .. } => { fail_message("ruta destino PNG no válida"); return 1 } }
+            let webp_dir = std.path.parent(web_poster) catch { NotFound { .. } => { fail_message("ruta destino WebP no válida"); return 1 } }
+            let png_ok = directory_available(png_dir) catch { std.sys.IoError { .. } => false }
+            let webp_ok = directory_available(webp_dir) catch { std.sys.IoError { .. } => false }
+            png_ok && webp_ok
+        }
+        if !plugin_dir_ok || !web_dir_ok || !poster_dirs_ok {
+            if !webp_temp.is_empty() { remove_temp(webp_temp) }
+            fail_message("falta un directorio destino; no se escribió ningún recurso")
+            return 1
+        }
+        let video_same = same_file(plugin, web) catch { std.sys.IoError { .. } => false }
+        let source_same = same_file(source, plugin) catch { std.sys.IoError { .. } => false }
+        let png_same = if poster.is_empty() { true } else {
+            same_file(poster, plugin_poster) catch { std.sys.IoError { .. } => false }
+        }
+        let webp_same = if poster.is_empty() { true } else {
+            same_file(webp_temp, web_poster) catch { std.sys.IoError { .. } => false }
+        }
+        let poster_same = png_same && webp_same
+        if video_same && source_same && poster_same {
+            if !webp_temp.is_empty() { remove_temp(webp_temp) }
+            std.sys.Stdio.write_out("guard-assets: recursos ya publicados; sin cambios\n")?
+            return 0
+        }
+        if !video_same || !source_same {
+            copy_atomic(source, plugin) catch {
+                std.sys.IoError { .. } => { if !webp_temp.is_empty() { remove_temp(webp_temp) }; fail_message("falló publicación plugin"); return 1 }
+                std.sys.Nonzero { .. } => { if !webp_temp.is_empty() { remove_temp(webp_temp) }; fail_message("destino plugin inseguro o error de copia"); return 1 }
+                NotFound { .. } => { if !webp_temp.is_empty() { remove_temp(webp_temp) }; fail_message("directorio plugin no disponible"); return 1 }
+            }
+            copy_atomic(source, web) catch {
+                std.sys.IoError { .. } => { if !webp_temp.is_empty() { remove_temp(webp_temp) }; fail_message("falló publicación web"); return 1 }
+                std.sys.Nonzero { .. } => { if !webp_temp.is_empty() { remove_temp(webp_temp) }; fail_message("destino web inseguro o error de copia"); return 1 }
+                NotFound { .. } => { if !webp_temp.is_empty() { remove_temp(webp_temp) }; fail_message("directorio web no disponible"); return 1 }
+            }
+        }
+        if !poster.is_empty() && !png_same {
+            copy_atomic(poster, plugin_poster) catch {
+                std.sys.IoError { .. } => { remove_temp(webp_temp); fail_message("falló publicación PNG plugin"); return 1 }
+                std.sys.Nonzero { .. } => { remove_temp(webp_temp); fail_message("destino PNG inseguro o error de copia"); return 1 }
+                NotFound { .. } => { remove_temp(webp_temp); fail_message("directorio PNG plugin no disponible"); return 1 }
+            }
+        }
+        if !poster.is_empty() && !webp_same {
+            copy_atomic(webp_temp, web_poster) catch {
+                std.sys.IoError { .. } => { remove_temp(webp_temp); fail_message("falló publicación WebP web"); return 1 }
+                std.sys.Nonzero { .. } => { remove_temp(webp_temp); fail_message("destino WebP inseguro o error de copia"); return 1 }
+                NotFound { .. } => { remove_temp(webp_temp); fail_message("directorio WebP no disponible"); return 1 }
+            }
+        }
+        if !webp_temp.is_empty() { remove_temp(webp_temp) }
+        std.sys.Stdio.write_out("guard-assets: recursos solicitados publicados\n")?
+        return 0
+    }
+}
+
+test "probe accepts only the specified silent render" {
+    assert probe_is_valid("codec_name=h264\ncodec_type=video\navg_frame_rate=30/1\nnb_frames=360\nduration=12.000000\n")
+    assert !probe_is_valid("codec_name=h264\ncodec_type=video\navg_frame_rate=24/1\nnb_frames=288\nduration=12.000000\n")
+    assert !probe_is_valid("codec_name=h264\ncodec_type=video\navg_frame_rate=30/1\nnb_frames=360\nduration=12.000000\ncodec_type=audio\n")
+    assert !probe_is_valid("codec_name=hevc\ncodec_type=video\navg_frame_rate=30/1\nnb_frames=360\nduration=12.000000\n")
+}
+
+test "web poster follows the draconarium build asset path" {
+    assert WEB_POSTER == "../blood-web/examples/draconarium/assets/img/wyvern-poster.webp"
+}
+

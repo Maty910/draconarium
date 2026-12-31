@@ -1,0 +1,693 @@
+/// Draconarium command-line interface: deterministic dragon traits from a seed name,
+/// Bloodshot film `--set` flags, and a curated showcase bestiary.
+namespace draconarium.cli
+
+const USAGE_SHORT: str = r#"usage: draconarium <command> [options]
+  traits <name> [--json]    summarize a dragon's traits
+  film-args <name>          Bloodshot --set flags
+  bestiary [--json]         curated showcase seeds
+  familiar-atlas [--out PATH] [--renders DIR] [--cols N] [--rows N] [--json]
+  sprite --in FILE.png [--cols N] [--rows N] [--raw]
+try: draconarium --help"#
+
+const USAGE: str = r#"draconarium — deterministic dragon traits derived from a name
+
+usage: draconarium <command> [options]
+  draconarium traits <name> [--json]
+  draconarium film-args <name>
+  draconarium bestiary [--json]
+  draconarium familiar-atlas [--out PATH] [--renders DIR] [--cols N] [--rows N] [--json]
+  draconarium sprite --in FILE.png [--cols N] [--rows N] [--raw]
+  draconarium --help | -h
+
+commands:
+  traits <name>     Single-line summary: name, lineage and the eight trait axes
+                    as Name(index). With --json prints one trait object.
+  film-args <name>  Print the Bloodshot film --set flags in axis order:
+                    pose head wings tail dorsum integument skin tincture.
+  bestiary          Table of curated showcase seeds grouped by pose. With --json
+                    prints an array of trait objects in the same order.
+  familiar-atlas    Build truecolor ANSI half-block sprites for the OpenCode
+                    familiar (passant, rampant, volant, sejant, dormant) from
+                    PNG renders. Writes JSON to --out (default
+                    familiar/sprites.json); --renders defaults to renders/hito-2b;
+                    --cols defaults to 36, --rows to 11. With --json prints a
+                    machine-readable summary.
+  sprite            Convert one PNG to stdout as truecolor ANSI half-block lines.
+                    --in FILE.png is required; --cols/--rows default to 36/11.
+                    With --raw prints only the ANSI lines, otherwise a JSON doc.
+
+flags:
+  --json            Machine-readable JSON; accepted before or after the subcommand.
+  --out PATH        Atlas output path (familiar-atlas).
+  --renders DIR     Source render directory (familiar-atlas).
+  --in FILE.png     Input PNG (sprite).
+  --cols N          Grid columns, 1..500 (default 36).
+  --rows N          Text rows, 1..500 (default 11; pixel rows = 2*rows).
+  --raw             Print raw ANSI lines without JSON (sprite).
+  -h, --help        Print this help and exit 0.
+  --                Treat every following token as positional (for names starting -).
+
+JSON schema:
+  {"name": "...", "lineage": 1,
+   "pose": {"name": "Passant", "index": 4}, ... eight axes ...,
+   "tincture": {"name": "Copper", "index": 7}}
+
+exit codes:
+  0  success or --help
+  1  runtime failure (I/O, PNG decode, atlas write)
+  2  missing command, unknown command or bad usage"#
+
+@derive(Eq, Show, std.Json)
+pub struct TraitView {
+    pub name: str
+    pub index: u64
+}
+
+@derive(std.Json)
+pub struct TraitDoc {
+    pub name: str
+    pub lineage: u64
+    pub pose: TraitView
+    pub head: TraitView
+    pub wings: TraitView
+    pub tail: TraitView
+    pub dorsum: TraitView
+    pub integument: TraitView
+    pub skin: TraitView
+    pub tincture: TraitView
+}
+
+@derive(Copy, Eq, Show)
+pub enum Command {
+    Help,
+    Traits,
+    FilmArgs,
+    Bestiary,
+    FamiliarAtlas,
+    Sprite,
+    BadUsage,
+    Unknown,
+}
+
+pub struct Request {
+    pub cmd: Command
+    pub json: bool
+    pub raw: bool
+    pub name: str
+    pub detail: str
+    pub out_path: str
+    pub in_path: str
+    pub renders_dir: str
+    pub cols: u64
+    pub rows: u64
+}
+
+priv fn pose_view(p: draconarium.draco.Pose) -> TraitView {
+    match p {
+        .Rampant => TraitView { name: "Rampant", index: 0 },
+        .Volant => TraitView { name: "Volant", index: 1 },
+        .Sejant => TraitView { name: "Sejant", index: 2 },
+        .Dormant => TraitView { name: "Dormant", index: 3 },
+        .Passant => TraitView { name: "Passant", index: 4 },
+    }
+}
+
+priv fn head_view(h: draconarium.draco.Head) -> TraitView {
+    match h {
+        .Horned => TraitView { name: "Horned", index: 0 },
+        .Antlered => TraitView { name: "Antlered", index: 1 },
+        .Crested => TraitView { name: "Crested", index: 2 },
+        .Frilled => TraitView { name: "Frilled", index: 3 },
+    }
+}
+
+priv fn wings_view(w: draconarium.draco.Wings) -> TraitView {
+    match w {
+        .Bat => TraitView { name: "Bat", index: 0 },
+        .Feathered => TraitView { name: "Feathered", index: 1 },
+        .Fin => TraitView { name: "Fin", index: 2 },
+        .Ribbon => TraitView { name: "Ribbon", index: 3 },
+    }
+}
+
+priv fn tail_view(t: draconarium.draco.Tail) -> TraitView {
+    match t {
+        .Spade => TraitView { name: "Spade", index: 0 },
+        .Club => TraitView { name: "Club", index: 1 },
+        .Coil => TraitView { name: "Coil", index: 2 },
+        .Fan => TraitView { name: "Fan", index: 3 },
+        .Whip => TraitView { name: "Whip", index: 4 },
+    }
+}
+
+priv fn dorsum_view(d: draconarium.draco.Dorsum) -> TraitView {
+    match d {
+        .Smooth => TraitView { name: "Smooth", index: 0 },
+        .Ridge => TraitView { name: "Ridge", index: 1 },
+        .Sail => TraitView { name: "Sail", index: 2 },
+        .Quills => TraitView { name: "Quills", index: 3 },
+    }
+}
+
+priv fn integument_view(i: draconarium.draco.Integument) -> TraitView {
+    match i {
+        .Scutes => TraitView { name: "Scutes", index: 0 },
+        .Pebbled => TraitView { name: "Pebbled", index: 1 },
+        .Serpentine => TraitView { name: "Serpentine", index: 2 },
+        .Tessellated => TraitView { name: "Tessellated", index: 3 },
+    }
+}
+
+priv fn skin_view(s: draconarium.draco.Skin) -> TraitView {
+    match s {
+        .Scaled => TraitView { name: "Scaled", index: 0 },
+        .Metal => TraitView { name: "Metal", index: 1 },
+        .Enamel => TraitView { name: "Enamel", index: 2 },
+        .Ember => TraitView { name: "Ember", index: 3 },
+        .Frost => TraitView { name: "Frost", index: 4 },
+        .Storm => TraitView { name: "Storm", index: 5 },
+    }
+}
+
+priv fn tincture_view(t: draconarium.draco.Tincture) -> TraitView {
+    match t {
+        .Gold => TraitView { name: "Gold", index: 0 },
+        .Silver => TraitView { name: "Silver", index: 1 },
+        .Crimson => TraitView { name: "Crimson", index: 2 },
+        .Cobalt => TraitView { name: "Cobalt", index: 3 },
+        .Viridian => TraitView { name: "Viridian", index: 4 },
+        .Obsidian => TraitView { name: "Obsidian", index: 5 },
+        .Amethyst => TraitView { name: "Amethyst", index: 6 },
+        .Copper => TraitView { name: "Copper", index: 7 },
+    }
+}
+
+/// Pure trait snapshot for a name, matching the public JSON schema.
+pub fn trait_doc(name: str) -> TraitDoc {
+    let t: draconarium.draco.Traits = draconarium.draco.traits(name)
+    TraitDoc {
+        name: name.clone(),
+        lineage: t.lineage,
+        pose: pose_view(t.pose),
+        head: head_view(t.head),
+        wings: wings_view(t.wings),
+        tail: tail_view(t.tail),
+        dorsum: dorsum_view(t.dorsum),
+        integument: integument_view(t.integument),
+        skin: skin_view(t.skin),
+        tincture: tincture_view(t.tincture),
+    }
+}
+
+/// Single-line human summary: name, lineage, then the eight axes as Name(index).
+pub fn format_traits(name: str) -> str {
+    let d: TraitDoc = trait_doc(name)
+    "${d.name}  lineage ${d.lineage}  pose ${d.pose.name}(${d.pose.index})  head ${d.head.name}(${d.head.index})  wings ${d.wings.name}(${d.wings.index})  tail ${d.tail.name}(${d.tail.index})  dorsum ${d.dorsum.name}(${d.dorsum.index})  integument ${d.integument.name}(${d.integument.index})  skin ${d.skin.name}(${d.skin.index})  tincture ${d.tincture.name}(${d.tincture.index})"
+}
+
+/// Bloodshot film `--set` flags in normative axis order, as one line.
+pub fn film_args(name: str) -> str {
+    let d: TraitDoc = trait_doc(name)
+    "--set pose=${d.pose.index} --set head=${d.head.index} --set wings=${d.wings.index} --set tail=${d.tail.index} --set dorsum=${d.dorsum.index} --set integument=${d.integument.index} --set skin=${d.skin.index} --set tincture=${d.tincture.index}"
+}
+
+/// Curated showcase seeds, grouped by pose in enum order (Rampant, Volant, Sejant,
+/// Dormant, Passant) and ordered within each pose by discovery order.
+///
+/// Found during development by a greedy set-cover search over a dragon/English wordlist
+/// plus `seed-0`..`seed-9999`: the seven required names (draconarium, emberclaw, firewyrm,
+/// hemogram, bloodshot, blood, opencode) already covered four poses, then the search picked
+/// names that complete all five poses and all 40 axis values within 16 rows.
+const BESTIARY_SEEDS: [str; 16] = [
+    "firewyrm", "gale", "nebula",
+    "blood", "opencode", "obsidian",
+    "draconarium", "hemogram", "bloodshot", "oracle",
+    "seed-1776", "dragon", "scute",
+    "emberclaw", "stone", "photon",
+]
+
+/// Trait docs for the curated bestiary, in table/JSON order.
+pub fn bestiary_docs() -> Vec<TraitDoc> {
+    let docs: Vec<TraitDoc> = Vec.new<TraitDoc>()
+    for seed in BESTIARY_SEEDS {
+        docs.push(trait_doc(seed))
+    }
+    docs
+}
+
+priv fn cell(v: TraitView) -> str {
+    "${v.name}(${v.index})"
+}
+
+priv fn pad_right(s: str, width: u64) -> str {
+    let out: str = s.clone()
+    let n: u64 = s.len()
+    if n < width {
+        for _i in 0..(width - n) {
+            out.push(" ")
+        }
+    }
+    out
+}
+
+priv fn bestiary_header() -> str {
+    let line: str = pad_right("name", 12)
+    line.push("  ")
+    line.push(pad_right("pose", 11))
+    line.push("  ")
+    line.push(pad_right("head", 12))
+    line.push("  ")
+    line.push(pad_right("wings", 13))
+    line.push("  ")
+    line.push(pad_right("tail", 9))
+    line.push("  ")
+    line.push(pad_right("dorsum", 10))
+    line.push("  ")
+    line.push(pad_right("integument", 15))
+    line.push("  ")
+    line.push(pad_right("skin", 10))
+    line.push("  ")
+    line.push("tincture")
+    line
+}
+
+priv fn bestiary_row(d: TraitDoc) -> str {
+    let line: str = pad_right(d.name, 12)
+    line.push("  ")
+    line.push(pad_right(cell(d.pose), 11))
+    line.push("  ")
+    line.push(pad_right(cell(d.head), 12))
+    line.push("  ")
+    line.push(pad_right(cell(d.wings), 13))
+    line.push("  ")
+    line.push(pad_right(cell(d.tail), 9))
+    line.push("  ")
+    line.push(pad_right(cell(d.dorsum), 10))
+    line.push("  ")
+    line.push(pad_right(cell(d.integument), 15))
+    line.push("  ")
+    line.push(pad_right(cell(d.skin), 10))
+    line.push("  ")
+    line.push(cell(d.tincture))
+    line
+}
+
+/// Table with a header row plus one row per curated seed, grouped by pose.
+pub fn format_bestiary() -> str {
+    let docs: Vec<TraitDoc> = bestiary_docs()
+    let out: str = bestiary_header()
+    for doc in docs {
+        out.push("\n")
+        out.push(bestiary_row(doc))
+    }
+    out
+}
+
+/// Exit status for a parsed command: 0 on success/help, 2 on usage errors.
+pub fn exit_code(cmd: Command) -> u8 {
+    match cmd {
+        .Help | .Traits | .FilmArgs | .Bestiary | .FamiliarAtlas | .Sprite => 0u8,
+        .BadUsage | .Unknown => 2u8,
+    }
+}
+
+priv fn bad_request(json: bool, detail: str) -> Request {
+    Request {
+        cmd: .BadUsage,
+        json,
+        raw: false,
+        name: "",
+        detail: detail.clone(),
+        out_path: "",
+        in_path: "",
+        renders_dir: "",
+        cols: 0,
+        rows: 0,
+    }
+}
+
+priv fn parse_dim(text: str) -> Option<u64> {
+    let v: u64 = try {
+        std.num.parse_u64(text)?
+    } catch {
+        std.Malformed { .. } => 0u64,
+        std.Overflow { .. } => 0u64,
+    }
+    if v == 0u64 || v > 500u64 {
+        .None
+    } else {
+        .Some(v)
+    }
+}
+
+/// Pure argument parser. Flags may appear before, between or after positional tokens;
+/// `--` ends flag parsing. Usable arguments and values are validated here.
+pub fn parse_args(args: [str]) -> Request {
+    let want_json = false
+    let want_raw = false
+    let want_help = false
+    let positional_only = false
+    let words: Vec<str> = Vec.new<str>()
+    let opt_out: Option<str> = .None
+    let opt_in: Option<str> = .None
+    let opt_renders: Option<str> = .None
+    let opt_cols: Option<str> = .None
+    let opt_rows: Option<str> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        let arg: str = args[i].clone()
+        i += 1u64
+        if !positional_only {
+            if arg == "--" {
+                positional_only = true
+                continue
+            }
+            if arg == "--json" {
+                want_json = true
+                continue
+            }
+            if arg == "--raw" {
+                want_raw = true
+                continue
+            }
+            if arg == "-h" || arg == "--help" {
+                want_help = true
+                continue
+            }
+            if arg == "--out" || arg == "--in" || arg == "--renders" || arg == "--cols" || arg == "--rows" {
+                if i >= args.len() {
+                    return bad_request(want_json, "option '${arg}' requires a value")
+                }
+                let val: str = args[i].clone()
+                i += 1u64
+                if arg == "--out" {
+                    opt_out = .Some(val)
+                } else if arg == "--in" {
+                    opt_in = .Some(val)
+                } else if arg == "--renders" {
+                    opt_renders = .Some(val)
+                } else if arg == "--cols" {
+                    opt_cols = .Some(val)
+                } else {
+                    opt_rows = .Some(val)
+                }
+                continue
+            }
+            if arg != "-" && arg.starts_with("-") {
+                return bad_request(want_json, "unknown option '${arg}'")
+            }
+        }
+        words.push(arg.clone())
+    }
+    if want_help {
+        return Request {
+            cmd: .Help,
+            json: want_json,
+            raw: false,
+            name: "",
+            detail: "",
+            out_path: "",
+            in_path: "",
+            renders_dir: "",
+            cols: 0,
+            rows: 0,
+        }
+    }
+    if words.len() == 0 {
+        return bad_request(want_json, "missing command")
+    }
+    let command: str = words[0].clone()
+    if command == "familiar-atlas" {
+        if want_raw {
+            return bad_request(want_json, "unknown option '--raw'")
+        }
+        if opt_in.is_some() {
+            return bad_request(want_json, "unknown option '--in'")
+        }
+        if words.len() != 1u64 {
+            return bad_request(want_json, "familiar-atlas takes no positional arguments")
+        }
+        let cols: u64 = match opt_cols {
+            .None => draconarium.familiar.DEFAULT_COLS,
+            .Some(text) => match parse_dim(text) {
+                .Some(v) => v,
+                .None => return bad_request(want_json, "invalid value for --cols: '${text}'"),
+            },
+        }
+        let rows: u64 = match opt_rows {
+            .None => draconarium.familiar.DEFAULT_ROWS,
+            .Some(text) => match parse_dim(text) {
+                .Some(v) => v,
+                .None => return bad_request(want_json, "invalid value for --rows: '${text}'"),
+            },
+        }
+        let out_path: str = match opt_out {
+            .Some(v) => v,
+            .None => draconarium.familiar.DEFAULT_OUT.clone(),
+        }
+        let renders_dir: str = match opt_renders {
+            .Some(v) => v,
+            .None => draconarium.familiar.DEFAULT_RENDERS.clone(),
+        }
+        return Request {
+            cmd: .FamiliarAtlas,
+            json: want_json,
+            raw: false,
+            name: "",
+            detail: "",
+            out_path,
+            in_path: "",
+            renders_dir,
+            cols,
+            rows,
+        }
+    }
+    if command == "sprite" {
+        if opt_out.is_some() {
+            return bad_request(want_json, "unknown option '--out'")
+        }
+        if opt_renders.is_some() {
+            return bad_request(want_json, "unknown option '--renders'")
+        }
+        if words.len() != 1u64 {
+            return bad_request(want_json, "sprite takes no positional arguments")
+        }
+        let in_path: str = match opt_in {
+            .Some(v) => v,
+            .None => return bad_request(want_json, "sprite requires --in FILE.png"),
+        }
+        let cols: u64 = match opt_cols {
+            .None => draconarium.familiar.DEFAULT_COLS,
+            .Some(text) => match parse_dim(text) {
+                .Some(v) => v,
+                .None => return bad_request(want_json, "invalid value for --cols: '${text}'"),
+            },
+        }
+        let rows: u64 = match opt_rows {
+            .None => draconarium.familiar.DEFAULT_ROWS,
+            .Some(text) => match parse_dim(text) {
+                .Some(v) => v,
+                .None => return bad_request(want_json, "invalid value for --rows: '${text}'"),
+            },
+        }
+        return Request {
+            cmd: .Sprite,
+            json: want_json,
+            raw: want_raw,
+            name: "",
+            detail: "",
+            out_path: "",
+            in_path,
+            renders_dir: "",
+            cols,
+            rows,
+        }
+    }
+    if opt_out.is_some() {
+        return bad_request(want_json, "unknown option '--out'")
+    }
+    if opt_in.is_some() {
+        return bad_request(want_json, "unknown option '--in'")
+    }
+    if opt_renders.is_some() {
+        return bad_request(want_json, "unknown option '--renders'")
+    }
+    if opt_cols.is_some() {
+        return bad_request(want_json, "unknown option '--cols'")
+    }
+    if opt_rows.is_some() {
+        return bad_request(want_json, "unknown option '--rows'")
+    }
+    if want_raw {
+        return bad_request(want_json, "unknown option '--raw'")
+    }
+    if command == "traits" || command == "film-args" {
+        if words.len() != 2 {
+            let detail: str = if words.len() < 2 {
+                "${command} requires exactly one <name>"
+            } else {
+                "${command} accepts exactly one <name>"
+            }
+            return bad_request(want_json, detail)
+        }
+        let kind: Command = if command == "traits" { .Traits } else { .FilmArgs }
+        return Request {
+            cmd: kind,
+            json: want_json,
+            raw: false,
+            name: words[1].clone(),
+            detail: "",
+            out_path: "",
+            in_path: "",
+            renders_dir: "",
+            cols: 0,
+            rows: 0,
+        }
+    }
+    if command == "bestiary" {
+        if words.len() != 1 {
+            return bad_request(want_json, "bestiary takes no arguments")
+        }
+        return Request {
+            cmd: .Bestiary,
+            json: want_json,
+            raw: false,
+            name: "",
+            detail: "",
+            out_path: "",
+            in_path: "",
+            renders_dir: "",
+            cols: 0,
+            rows: 0,
+        }
+    }
+    Request {
+        cmd: .Unknown,
+        json: want_json,
+        raw: false,
+        name: "",
+        detail: command,
+        out_path: "",
+        in_path: "",
+        renders_dir: "",
+        cols: 0,
+        rows: 0,
+    }
+}
+
+priv fn write_out(s: str) -> () needs { std.sys.Stdio } {
+    let ok: bool = try {
+        std.sys.Stdio.write_out(s)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    let _ = ok
+}
+
+priv fn write_err(s: str) -> () needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+/// Run the CLI with already-collected arguments (without the program name).
+/// Relative input paths resolve against the current directory.
+pub fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let root: str = ""
+    let req: Request = parse_args(args)
+    match req.cmd {
+        .Help => {
+            write_out("${USAGE}\n")
+            exit_code(Command.Help)
+        }
+        .Traits => {
+            let text: str = if req.json {
+                std.json.encode(trait_doc(req.name))
+            } else {
+                format_traits(req.name)
+            }
+            write_out("${text}\n")
+            exit_code(Command.Traits)
+        }
+        .FilmArgs => {
+            let text: str = film_args(req.name)
+            write_out("${text}\n")
+            exit_code(Command.FilmArgs)
+        }
+        .Bestiary => {
+            let text: str = if req.json {
+                std.json.encode(bestiary_docs())
+            } else {
+                format_bestiary()
+            }
+            write_out("${text}\n")
+            exit_code(Command.Bestiary)
+        }
+        .BadUsage => {
+            write_err("draconarium: ${req.detail}")
+            write_err(USAGE_SHORT)
+            exit_code(Command.BadUsage)
+        }
+        .Unknown => {
+            write_err("draconarium: unknown command '${req.detail}'")
+            write_err(USAGE_SHORT)
+            exit_code(Command.Unknown)
+        }
+        .FamiliarAtlas => {
+            let rc: u8 = try {
+                let doc: draconarium.familiar.AtlasDoc =
+                    draconarium.familiar.build_atlas(req.cols, req.rows, req.renders_dir, root)?
+                let bytes: u64 = draconarium.familiar.write_atlas(req.out_path, doc)?
+                let out: str = if req.json {
+                    std.json.encode(draconarium.familiar.AtlasSummary {
+                        path: req.out_path.clone(),
+                        cols: req.cols,
+                        rows: req.rows,
+                        states: draconarium.familiar.STATE_COUNT,
+                        bytes,
+                    })
+                } else {
+                    "familiar atlas: ${req.out_path} (${draconarium.familiar.STATE_COUNT} states, ${req.cols}x${req.rows}, ${bytes} bytes)"
+                }
+                write_out("${out}\n")
+                0u8
+            } catch {
+                draconarium.familiar.AtlasError { message } => {
+                    write_err("draconarium: ${message}")
+                    1u8
+                }
+            }
+            rc
+        }
+        .Sprite => {
+            let rc: u8 = try {
+                let png: Vec<u8> = draconarium.familiar.read_image_file(req.in_path, root)?
+                let lines: Vec<str> = draconarium.familiar.lines_for_png(png, req.cols, req.rows)?
+                if req.raw {
+                    for line in lines {
+                        write_out("${line}\n")
+                    }
+                } else {
+                    let doc: draconarium.sprite.SpriteDoc = draconarium.sprite.SpriteDoc {
+                        cols: req.cols,
+                        rows: req.rows,
+                        lines,
+                    }
+                    write_out("${std.json.encode(doc)}\n")
+                }
+                0u8
+            } catch {
+                draconarium.familiar.AtlasError { message } => {
+                    write_err("draconarium: ${message}")
+                    1u8
+                }
+            }
+            rc
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args: Vec<str> = std.os.args()
+        run(args.view_of())
+    }
+}

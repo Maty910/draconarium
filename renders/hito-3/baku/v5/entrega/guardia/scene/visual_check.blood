@@ -1,0 +1,79 @@
+/// Compare two existing images without opening or rendering a scene.
+/// Required args: reference, candidate, diff, metrics. Optional: max_mse (default 0).
+namespace draconarium.studies.baku.visual_check
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn reject(message: str) needs { baku.Baku } fails { baku.BaError } {
+    baku.set_last_error(message)
+    fail baku.BaError { status: baku.BA_INVALID_ARGUMENT }
+}
+
+pub fn run(s: baku.Scene) needs { baku.Baku, std.sys.Fs } fails { baku.BaError } {
+    let reference = baku.arg_str("reference", "")
+    let candidate = baku.arg_str("candidate", "")
+    let diff_path = baku.arg_str("diff", "")
+    let metrics_path = baku.arg_str("metrics", "")
+    let max_mse = baku.arg_f32("max_mse", 0.0)
+
+    if reference.is_empty() || candidate.is_empty() || diff_path.is_empty() || metrics_path.is_empty() {
+        reject("visual_check: required args: reference, candidate, diff, metrics")?
+    }
+    if !reference.starts_with("/") || !candidate.starts_with("/")
+        || !diff_path.starts_with("/") || !metrics_path.starts_with("/") {
+        reject("visual_check: all paths must be absolute")?
+    }
+    if max_mse < 0.0 {
+        reject("visual_check: max_mse must be >= 0")?
+    }
+
+    let reference = std.path.normalize(reference)
+    let candidate = std.path.normalize(candidate)
+    let diff_path = std.path.normalize(diff_path)
+    let metrics_path = std.path.normalize(metrics_path)
+
+    if diff_path == reference || diff_path == candidate
+        || metrics_path == reference || metrics_path == candidate {
+        reject("visual_check: output path must not equal either input path")?
+    }
+    if metrics_path == diff_path {
+        reject("visual_check: diff and metrics outputs must be different paths")?
+    }
+    if !exists(reference) {
+        reject("visual_check: reference image is missing or unreadable: ${reference}")?
+    }
+    if !exists(candidate) {
+        reject("visual_check: candidate image is missing or unreadable: ${candidate}")?
+    }
+    if exists(diff_path) || exists(metrics_path) {
+        reject("visual_check: output paths must not already exist; choose fresh diff and metrics paths")?
+    }
+
+    let ref_stats = baku.image_stats(reference)?
+    let cand_stats = baku.image_stats(candidate)?
+    if ref_stats.width != cand_stats.width || ref_stats.height != cand_stats.height {
+        reject("visual_check: dimensions differ: reference=${ref_stats.width}x${ref_stats.height} candidate=${cand_stats.width}x${cand_stats.height}")?
+    }
+
+    let result = baku.visual_diff(reference, candidate, diff_path)?
+    let passed = result.mse <= max_mse.to_f64()
+    let report = "reference=${reference}\ncandidate=${candidate}\ndiff=${diff_path}\nwidth=${ref_stats.width}\nheight=${ref_stats.height}\nmax_mse=${max_mse}\nresult=${if passed { "PASS" } else { "FAIL" }}\nmse=${result.mse}\nssim=${result.ssim}\npsnr_db=${result.psnr_db}\nmean_abs_diff=${result.mean_abs_diff}\nmax_abs_diff=${result.max_abs_diff}\nchanged_pct=${result.changed_pct}\nbbox_2d=${result.bbox_2d[0]},${result.bbox_2d[1]},${result.bbox_2d[2]},${result.bbox_2d[3]}\n"
+    try {
+        std.sys.write_text(metrics_path, report)?
+    } catch {
+        std.sys.IoError { .. } => {
+            baku.set_last_error("visual_check: cannot write metrics file: ${metrics_path}")
+            fail baku.BaError { status: baku.BA_IO }
+        }
+    }
+
+    if !passed {
+        baku.set_last_error("visual_check: FAIL mse=${result.mse} exceeds max_mse=${max_mse}; metrics=${metrics_path}")
+        fail baku.BaError { status: baku.BA_ENGINE }
+    }
+    let _ = s
+}

@@ -1,0 +1,22 @@
+{
+  "compilerOptions": {
+    "target": "ES2021",
+    "module": "Preserve",
+    "moduleResolution": "Bundler",
+    "allowJs": true,
+    "checkJs": true,
+    "noEmit": true,
+    "strict": true,
+    "lib": ["ES2023"],
+    "types": [],
+    "paths": {
+      "@opencode/plugin": ["/home/ma7ito/dev/opencode/packages/desktop/plugins/types/plugin.d.ts"],
+      "@opencode/ui": ["/home/ma7ito/dev/opencode/packages/desktop/plugins/types/ui.d.ts"],
+      "@rune/ui": ["/home/ma7ito/dev/opencode/packages/desktop/plugins/types/ui.d.ts"]
+    }
+  },
+  "files": [
+    "/home/ma7ito/dev/opencode/packages/desktop/plugins/opencode.d.ts"
+  ],
+  "include": ["runtime.js", "project-state.js", "presentation-policy.js"]
+}

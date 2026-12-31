@@ -1,0 +1,1356 @@
+/// Emberclaw guard study — Blood 0.0.26 + Baku (Blender 5.3).
+///
+/// 12 s curious/relaxed guard loop with continuous asymmetric breathing,
+/// eye-led glances (eyes lead head by 5 frames / 166.7 ms at 30 fps),
+/// head tilt and jaw/eyelid follow.
+/// quick-close / soft-open blinks. Built from `breath.blood`; preserves the
+/// frozen f0 OBJ coordinates and uses the original film pivots:
+///   HEAD_PIVOT (0,1.091,0.863), NECK_PIVOT (0,0.76,0.40),
+///   JAW_PIVOT (0,-0.032,0.035), eye_center(s)=(0.122*s,0.062,0.194),
+///   lid_axis=(0,0.062,0.194) in film Y-up, converted to Baku Z-up
+///   (x, y, z)_film -> (x, -z, y)_baku.
+///
+/// Head/horns/teeth_head/eyes/pupils/eyelids/jaw/teeth_jaw follow a rigid
+/// object rotation about the f0 head pivot (scale cancels in head*head0^-1).
+/// Jaw opening, blink and gaze are exact conjugated affine shape keys
+/// (including the film's non-uniform head scale) applied in head-rest space
+/// and therefore follow the head transform without detaching. Breathing uses
+/// the existing inspired targets; optional guard-left/right body + companion
+/// OBJs are loaded and verified the same way (see GUARD_FORMAT.md).
+///
+/// Modes:
+///   mode=poses  : four clay test poses (gaze_left, gaze_right, tilt,
+///                 blink_closed) as PNGs in out_dir.
+///   mode=animate: 12 s / 30 fps timeline; dry=true skips video render.
+///   mode=timing : asset-free 360-frame timing/seam/overlap gate.
+/// Example:
+///   ba run studies/baku/guard.blood --root . --arg mode=poses \
+///     --arg out_dir=renders/hito-3/baku/guard
+namespace draconarium.studies.baku.guard
+
+priv const DEFAULT_FIXED: str = "/tmp/opencode/draco-parts/emberclaw.obj"
+priv const DEFAULT_BODY: str = "/tmp/opencode/draco-parts/body.obj"
+priv const DEFAULT_INSPIRED_FIXED: str = "/tmp/opencode/draco-parts/emberclaw-inspired.obj"
+priv const DEFAULT_INSPIRED_BODY: str = "/tmp/opencode/draco-parts/inspired.obj"
+priv const DEFAULT_GUARD_LEFT_BODY: str = "/tmp/opencode/draco-parts/guard-left.obj"
+priv const DEFAULT_GUARD_LEFT_PARTS: str = "/tmp/opencode/draco-parts/guard-left-parts.obj"
+priv const DEFAULT_GUARD_RIGHT_BODY: str = "/tmp/opencode/draco-parts/guard-right.obj"
+priv const DEFAULT_GUARD_RIGHT_PARTS: str = "/tmp/opencode/draco-parts/guard-right-parts.obj"
+priv const DEFAULT_GUARD_FLICK_PARTS: str = "/tmp/opencode/draco-parts/guard-flick-parts.obj"
+priv const DEFAULT_PALETTE: str = "/tmp/opencode/draco-parts/palette-copper.json"
+priv const DEFAULT_OUT_DIR: str = "/tmp/opencode/draco-baku/renders/guard-12s-poses"
+priv const DEFAULT_OUT_MP4: str = "/tmp/opencode/draco-baku/renders/guard-12s.mp4"
+priv const GUARD_CYCLE: f32 = 12.0
+
+// ---------------------------------------------------------------------------
+// Small 3x3 / affine math in Baku Z-up coordinates (row-major matrices)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct M3 {
+    pub e: [f32; 9]
+}
+
+@derive(Copy)
+priv struct Aff {
+    pub r: M3
+    pub t: [f32; 3]
+}
+
+priv fn m_identity() -> M3 {
+    M3 { e: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] }
+}
+
+priv fn m_mul(a: M3, b: M3) -> M3 {
+    let e: [f32; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for i in 0..3 {
+        for j in 0..3 {
+            let sum = 0.0f32
+            for k in 0..3 {
+                sum += a.e[i * 3 + k] * b.e[k * 3 + j]
+            }
+            e[i * 3 + j] = sum
+        }
+    }
+    M3 { e }
+}
+
+priv fn m_vec(a: M3, v: [f32; 3]) -> [f32; 3] {
+    [
+        a.e[0] * v[0] + a.e[1] * v[1] + a.e[2] * v[2],
+        a.e[3] * v[0] + a.e[4] * v[1] + a.e[5] * v[2],
+        a.e[6] * v[0] + a.e[7] * v[1] + a.e[8] * v[2],
+    ]
+}
+
+priv fn m_transpose(a: M3) -> M3 {
+    M3 { e: [
+        a.e[0], a.e[3], a.e[6],
+        a.e[1], a.e[4], a.e[7],
+        a.e[2], a.e[5], a.e[8],
+    ] }
+}
+
+priv fn m_inv(a: M3) -> M3 {
+    let m = a.e
+    let c00 = m[4] * m[8] - m[5] * m[7]
+    let c01 = m[5] * m[6] - m[3] * m[8]
+    let c02 = m[3] * m[7] - m[4] * m[6]
+    let det = m[0] * c00 + m[1] * c01 + m[2] * c02
+    let inv = if std.f32.abs(det) > 1.0e-12 { 1.0 / det } else { 0.0 }
+    M3 { e: [
+        c00 * inv,
+        (m[2] * m[7] - m[1] * m[8]) * inv,
+        (m[1] * m[5] - m[2] * m[4]) * inv,
+        c01 * inv,
+        (m[0] * m[8] - m[2] * m[6]) * inv,
+        (m[2] * m[3] - m[0] * m[5]) * inv,
+        c02 * inv,
+        (m[1] * m[6] - m[0] * m[7]) * inv,
+        (m[0] * m[4] - m[1] * m[3]) * inv,
+    ] }
+}
+
+priv fn m_rot_axis(axis: [f32; 3], angle: f32) -> M3 {
+    let l = std.f32.sqrt(axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2])
+    let x = axis[0] / l
+    let y = axis[1] / l
+    let z = axis[2] / l
+    let c = std.f32.cos(angle)
+    let s = std.f32.sin(angle)
+    let t = 1.0 - c
+    M3 { e: [
+        t * x * x + c, t * x * y - s * z, t * x * z + s * y,
+        t * x * y + s * z, t * y * y + c, t * y * z - s * x,
+        t * x * z - s * y, t * y * z + s * x, t * z * z + c,
+    ] }
+}
+
+/// Blender XYZ rotation_euler extraction matching R = Rz(rz) * Ry(ry) * Rx(rx).
+priv fn m_euler_xyz(r: M3) -> [f32; 3] {
+    let sy = std.f32.clamp(-r.e[6], -1.0, 1.0)
+    let ry = std.f32.asin(sy)
+    let cy = std.f32.cos(ry)
+    if std.f32.abs(cy) > 1.0e-5 {
+        let rx = std.f32.atan2(r.e[7], r.e[8])
+        let rz = std.f32.atan2(r.e[3], r.e[0])
+        [rx, ry, rz]
+    } else {
+        let rx = std.f32.atan2(-r.e[5], r.e[4])
+        [rx, ry, 0.0]
+    }
+}
+
+priv fn aff_identity() -> Aff {
+    Aff { r: m_identity(), t: [0.0, 0.0, 0.0] }
+}
+
+priv fn aff_translate(x: f32, y: f32, z: f32) -> Aff {
+    Aff { r: m_identity(), t: [x, y, z] }
+}
+
+priv fn aff_rot(axis: [f32; 3], angle: f32) -> Aff {
+    Aff { r: m_rot_axis(axis, angle), t: [0.0, 0.0, 0.0] }
+}
+
+priv fn aff_scale(x: f32, y: f32, z: f32) -> Aff {
+    Aff { r: M3 { e: [x, 0.0, 0.0, 0.0, y, 0.0, 0.0, 0.0, z] }, t: [0.0, 0.0, 0.0] }
+}
+
+priv fn aff_compose(a: Aff, b: Aff) -> Aff {
+    Aff { r: m_mul(a.r, b.r), t: [
+        a.r.e[0] * b.t[0] + a.r.e[1] * b.t[1] + a.r.e[2] * b.t[2] + a.t[0],
+        a.r.e[3] * b.t[0] + a.r.e[4] * b.t[1] + a.r.e[5] * b.t[2] + a.t[1],
+        a.r.e[6] * b.t[0] + a.r.e[7] * b.t[1] + a.r.e[8] * b.t[2] + a.t[2],
+    ] }
+}
+
+priv fn aff_inv(a: Aff) -> Aff {
+    let ri = m_inv(a.r)
+    let t = m_vec(ri, [-a.t[0], -a.t[1], -a.t[2]])
+    Aff { r: ri, t }
+}
+
+priv fn aff_point(a: Aff, p: [f32; 3]) -> [f32; 3] {
+    let v = m_vec(a.r, p)
+    [v[0] + a.t[0], v[1] + a.t[1], v[2] + a.t[2]]
+}
+
+/// Rotation about world point p around unit axis (rightmost/only).
+priv fn aff_about(p: [f32; 3], axis: [f32; 3], angle: f32) -> Aff {
+    let r = m_rot_axis(axis, angle)
+    let rp = m_vec(r, p)
+    Aff { r, t: [p[0] - rp[0], p[1] - rp[1], p[2] - rp[2]] }
+}
+
+/// film about2: R(axis_a, a) after R(axis_b, b), both about p.
+priv fn aff_about2(p: [f32; 3], axis_a: [f32; 3], a: f32, axis_b: [f32; 3], b: f32) -> Aff {
+    aff_compose(aff_about(p, axis_a, a), aff_about(p, axis_b, b))
+}
+
+priv fn xf_points(xf: Aff, pos: Vec<f32>) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let n = pos.len() / 3u64
+    for i in 0..n {
+        let p: [f32; 3] = [pos[i * 3u64], pos[i * 3u64 + 1u64], pos[i * 3u64 + 2u64]]
+        let q = aff_point(xf, p)
+        out.push(q[0])
+        out.push(q[1])
+        out.push(q[2])
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Original film f0 transforms and pivots (converted to Baku Z-up)
+// ---------------------------------------------------------------------------
+
+priv fn bvec(x: f32, y: f32, z: f32) -> [f32; 3] { [x, -z, y] }
+
+priv fn hyaw0() -> f32 { 0.790 + 0.026 * std.f32.sin(0.7) }
+priv fn hpitch0() -> f32 { 0.148 + 0.024 * std.f32.sin(1.6) }
+priv fn hroll0() -> f32 { -8.0 * 3.14159265358979 / 180.0 }
+priv fn jaw0() -> f32 { 0.012 + 0.008 * std.f32.sin(0.9) + 0.003 * std.f32.sin(0.2) }
+
+priv fn neck_pivot_b() -> [f32; 3] { bvec(0.0, 0.76, 0.40) }
+priv fn head_pivot_b() -> [f32; 3] { bvec(0.0, 1.091, 0.863) }
+priv fn jaw_pivot_b() -> [f32; 3] { bvec(0.0, -0.032, 0.035) }
+priv fn eye_center_b(side: f32) -> [f32; 3] { bvec(0.122 * side, 0.062, 0.194) }
+priv fn lid_axis_b() -> [f32; 3] { bvec(0.0, 0.062, 0.194) }
+
+priv fn neck_aff0() -> Aff {
+    let ny = 0.018 * std.f32.sin(0.2)
+    let nx = 0.032 * std.f32.sin(-0.35)
+    // film AXIS_Y -> Baku Z; film AXIS_X -> Baku X
+    aff_about2(neck_pivot_b(), [0.0, 0.0, 1.0], ny, [1.0, 0.0, 0.0], nx)
+}
+
+/// film head transform in Baku: neck * T(HEAD_PIVOT) * Rz(yaw) * Rx(pitch)
+/// * Ry(-roll) * diag(1.55, 0.986575, 1.55). The last value is
+/// scale*0.0067*muzzle(95).
+priv fn head_aff(hyaw: f32, hpitch: f32, hroll: f32) -> Aff {
+    let rs = aff_compose(aff_rot([0.0, 0.0, 1.0], hyaw),
+             aff_compose(aff_rot([1.0, 0.0, 0.0], hpitch),
+             aff_compose(aff_rot([0.0, 1.0, 0.0], -hroll),
+                         aff_scale(1.55, 0.986575, 1.55))))
+    let hp = head_pivot_b()
+    let local = aff_compose(aff_translate(hp[0], hp[1], hp[2]), rs)
+    aff_compose(neck_aff0(), local)
+}
+
+priv fn head_aff0() -> Aff { head_aff(hyaw0(), hpitch0(), hroll0()) }
+
+priv fn gaze0_aff(side: f32) -> Aff {
+    aff_about(eye_center_b(side), [0.0, 0.0, 1.0], -0.027 * side)
+}
+
+/// film gaze(4, phase, side) pose for near/up/down weights (0..1).
+priv fn gaze_state_aff(side: f32, near: f32, up: f32, down: f32) -> Aff {
+    let yaw = -0.18 * near + 0.12 * up - 0.11 * down - side * (0.027 + 0.042 * near)
+    let pitch = 0.105 * near - 0.16 * up + 0.18 * down
+    aff_about2(eye_center_b(side), [0.0, 0.0, 1.0], yaw, [1.0, 0.0, 0.0], pitch)
+}
+
+priv fn head_delta(hyaw: f32, hpitch: f32, hroll: f32) -> Aff {
+    aff_compose(head_aff(hyaw, hpitch, hroll), aff_inv(head_aff0()))
+}
+
+priv fn jaw_extra(djaw: f32) -> Aff {
+    let h0 = head_aff0()
+    let jp = jaw_pivot_b()
+    let local = aff_about(jp, [1.0, 0.0, 0.0], djaw)
+    aff_compose(h0, aff_compose(local, aff_inv(h0)))
+}
+
+priv fn blink_extra(angle: f32) -> Aff {
+    let h0 = head_aff0()
+    let lp = lid_axis_b()
+    let local = aff_about(lp, [1.0, 0.0, 0.0], angle)
+    aff_compose(h0, aff_compose(local, aff_inv(h0)))
+}
+
+priv fn gaze_extra(side: f32, near: f32, up: f32, down: f32) -> Aff {
+    let h0 = head_aff0()
+    let new_g = gaze_state_aff(side, near, up, down)
+    let base_g_inv = aff_inv(gaze0_aff(side))
+    aff_compose(h0, aff_compose(new_g, aff_compose(base_g_inv, aff_inv(h0))))
+}
+
+/// Unit world-f0 direction into the mouth: film head-local -Z (back) maps to
+/// Baku local +Y, rotated/scaled into f0 world by the film head transform.
+priv fn teeth_inward_dir() -> [f32; 3] {
+    let h0 = head_aff0()
+    let d = m_vec(h0.r, [0.0, 1.0, 0.0])
+    let l = std.f32.sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2])
+    if l > 1.0e-9 { [d[0] / l, d[1] / l, d[2] / l] } else { [0.0, 1.0, 0.0] }
+}
+
+/// Closed-mouth tuck for teeth_head/teeth_jaw: shift inward by `dist` metres
+/// so no tooth tip pokes through the upper lip/nostril area in clay or copper.
+priv fn teeth_tuck_aff(dist: f32) -> Aff {
+    let d = teeth_inward_dir()
+    Aff { r: m_identity(), t: [d[0] * dist, d[1] * dist, d[2] * dist] }
+}
+
+/// Dry assertion that the TeethTuck shape key (weight 1) actually displaced
+/// teeth_head inward by exactly `dist` metres along the mouth-interior
+/// direction. Returns the measured mean inward shift.
+priv fn verify_teeth_tuck(s: baku.Scene, dist: f32) -> f32 needs { baku.Baku } fails { baku.BaError } {
+    let maybe = s.find_object("teeth_head")?
+    match maybe {
+        .None => {
+            baku.set_last_error("guard teeth tuck FAILED: teeth_head missing")
+            fail baku.BaError { status: baku.BA_ENGINE }
+        }
+        .Some(o) => {
+            let base = o.read_mesh()?
+            let ev = o.read_evaluated_mesh()?
+            if ev.positions.len() != base.positions.len() || base.positions.is_empty() {
+                baku.set_last_error("guard teeth tuck FAILED: teeth_head topology changed")
+                fail baku.BaError { status: baku.BA_ENGINE }
+            }
+            let n = base.positions.len() / 3u64
+            let d = teeth_inward_dir()
+            let mean = 0.0f32
+            for i in 0..n {
+                let k = i * 3u64
+                mean += ((ev.positions[k] - base.positions[k]) * d[0]
+                    + (ev.positions[k + 1u64] - base.positions[k + 1u64]) * d[1]
+                    + (ev.positions[k + 2u64] - base.positions[k + 2u64]) * d[2])
+            }
+            mean = mean / n.to_f32()
+            if std.f32.abs(mean - dist) > 0.00005f32 {
+                baku.set_last_error("guard teeth tuck FAILED: applied mean=${mean} expected=${dist}")
+                fail baku.BaError { status: baku.BA_ENGINE }
+            }
+            mean
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Materials / palette (clay default; optional independent copper JSON)
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+priv struct PaletteMat {
+    pub base_color: Vec<f32>
+    pub roughness: f32
+    pub metallic: f32
+    pub ior: f32
+    pub specular: f32
+    pub coat: f32
+    pub coat_roughness: f32
+    pub emission: Vec<f32>
+    pub emission_strength: f32
+}
+
+@derive(std.Json)
+priv struct GuardPaletteFile {
+    pub schema: str
+    pub skin: PaletteMat
+    pub plate: PaletteMat
+    pub membrane: PaletteMat
+    pub horn: PaletteMat
+    pub tooth: PaletteMat
+    pub iris: PaletteMat
+    pub pupil: PaletteMat
+    pub studio: PaletteMat
+}
+
+@derive(Copy)
+priv struct GuardMats {
+    pub skin: baku.Mat
+    pub plate: baku.Mat
+    pub membrane: baku.Mat
+    pub horn: baku.Mat
+    pub tooth: baku.Mat
+    pub iris: baku.Mat
+    pub pupil: baku.Mat
+    pub studio: baku.Mat
+    pub clay: bool
+}
+
+priv fn mat_from_spec(s: baku.Scene, name: str, m: PaletteMat) -> baku.Mat needs { baku.Baku } fails { baku.BaError } {
+    let bc: [f32; 3] = [0.5, 0.5, 0.5]
+    if m.base_color.len() == 3u64 {
+        bc[0] = m.base_color[0]
+        bc[1] = m.base_color[1]
+        bc[2] = m.base_color[2]
+    }
+    let em: [f32; 3] = [0.0, 0.0, 0.0]
+    if m.emission.len() == 3u64 {
+        em[0] = m.emission[0]
+        em[1] = m.emission[1]
+        em[2] = m.emission[2]
+    }
+    s.material(name, baku.Pbr {
+        base_color: bc,
+        roughness: m.roughness,
+        metallic: m.metallic,
+        ior: m.ior,
+        specular: m.specular,
+        coat: m.coat,
+        coat_roughness: m.coat_roughness,
+        emission: em,
+        emission_strength: m.emission_strength,
+    })?
+}
+
+priv fn make_materials(s: baku.Scene, clay: bool, palette_path: str) -> GuardMats needs { baku.Baku, std.sys.Fs } fails { baku.BaError } {
+    if clay {
+        let clay_m = s.material("Emberclaw Clay", baku.Pbr {
+            base_color: baku.srgb(0.67, 0.66, 0.64),
+            roughness: 0.82, metallic: 0.0, ior: 1.42, specular: 0.35,
+        })?
+        let jade: [f32; 3] = baku.srgb(115.0 / 255.0, 202.0 / 255.0, 159.0 / 255.0)
+        let iris = s.material("Jade Iris", baku.Pbr {
+            base_color: jade, roughness: 0.36, metallic: 0.0, ior: 1.42, specular: 0.5,
+            coat: 0.24, coat_roughness: 0.22,
+            emission: [jade[0] * 0.17, jade[1] * 0.17, jade[2] * 0.17], emission_strength: 1.0,
+        })?
+        let pupil = s.material("Glossy Black Pupil", baku.Pbr {
+            base_color: [0.006, 0.005, 0.005], roughness: 0.06, metallic: 0.0, ior: 1.58,
+            specular: 0.5, coat: 1.0, coat_roughness: 0.02,
+        })?
+        let ivory = s.material("Ivory Horn and Nails", baku.Pbr {
+            base_color: baku.srgb(228.0 / 255.0, 214.0 / 255.0, 182.0 / 255.0),
+            roughness: 0.42, metallic: 0.0, ior: 1.46, specular: 0.5,
+            coat: 0.26, coat_roughness: 0.22,
+        })?
+        let studio = s.material("Studio Slate", baku.Pbr {
+            base_color: baku.srgb(8.0 / 255.0, 11.0 / 255.0, 16.0 / 255.0),
+            roughness: 0.92, metallic: 0.0, ior: 1.46, specular: 0.5,
+        })?
+        return GuardMats { skin: clay_m, plate: clay_m, membrane: clay_m, horn: ivory,
+            tooth: ivory, iris, pupil, studio, clay: true }
+    }
+    let exists_ok = try { std.sys.Fs.exists(palette_path)? } catch { std.sys.IoError { .. } => false }
+    if !exists_ok {
+        baku.set_last_error("guard: copper palette missing: ${palette_path} (use clay=true or provide palette)")
+        fail baku.BaError { status: baku.BA_IO }
+    }
+    let text = try {
+        std.sys.Fs.read_text(palette_path)?
+    } catch {
+        std.sys.IoError { .. } => ""
+        std.Malformed { .. } => ""
+    }
+    if text.is_empty() {
+        baku.set_last_error("guard: cannot read copper palette: ${palette_path}")
+        fail baku.BaError { status: baku.BA_IO }
+    }
+    let file: GuardPaletteFile = try {
+        std.json.decode<GuardPaletteFile>(text)?
+    } catch {
+        std.json.Bad { .. } => {
+            baku.set_last_error("guard: malformed copper palette JSON: ${palette_path}")
+            fail baku.BaError { status: baku.BA_INVALID_ARGUMENT }
+        }
+    }
+    let skin = mat_from_spec(s, "Copper Skin", file.skin)?
+    let plate = mat_from_spec(s, "Copper Plates", file.plate)?
+    let membrane = mat_from_spec(s, "Copper Membrane", file.membrane)?
+    let horn = mat_from_spec(s, "Keratin Horn", file.horn)?
+    let tooth = mat_from_spec(s, "Ivory Teeth", file.tooth)?
+    let iris = mat_from_spec(s, "Jade Iris", file.iris)?
+    let pupil = mat_from_spec(s, "Glossy Black Pupil", file.pupil)?
+    let studio = mat_from_spec(s, "Studio Slate", file.studio)?
+    GuardMats { skin, plate, membrane, horn, tooth, iris, pupil, studio, clay: false }
+}
+
+priv fn has(s: str, lower: str, title: str) -> bool { s.contains(lower) || s.contains(title) }
+
+priv fn is_head_name(s: str) -> bool {
+    s == "head" || s == "jaw" || s == "teeth_head" || s == "teeth_jaw"
+        || s == "horns" || s == "eye_iris_r" || s == "eye_iris_l"
+        || s == "pupil_r" || s == "pupil_l" || s == "eyelids"
+}
+
+/// Copper role from source OBJ material slot name / group name.
+/// 0 skin, 1 plate, 2 membrane, 3 horn/keratin, 4 tooth, 5 iris, 6 pupil.
+priv fn role_of(tag: str) -> u32 {
+    if has(tag, "iris", "Iris") || has(tag, "eye", "Eye") {
+        if !has(tag, "eyelid", "Eyelid") { return 5u32 }
+    }
+    if has(tag, "pupil", "Pupil") { return 6u32 }
+    if has(tag, "tooth", "Tooth") || has(tag, "teeth", "Teeth") { return 4u32 }
+    if has(tag, "plate", "Plate") || has(tag, "scutes", "Scutes") { return 1u32 }
+    if has(tag, "membrane", "Membrane") { return 2u32 }
+    if has(tag, "horn", "Horn") || has(tag, "claw", "Claw") || has(tag, "nail", "Nail")
+        || has(tag, "keratin", "Keratin") { return 3u32 }
+    0u32
+}
+
+priv fn pick_mat(tag: str, m: GuardMats) -> baku.Mat {
+    if m.clay {
+        if has(tag, "pupil", "Pupil") { return m.pupil }
+        if has(tag, "iris", "Iris") || (has(tag, "eye", "Eye") && !has(tag, "eyelid", "Eyelid")) { return m.iris }
+        if has(tag, "horn", "Horn") || has(tag, "claw", "Claw") || has(tag, "nail", "Nail")
+            || has(tag, "tooth", "Tooth") || has(tag, "teeth", "Teeth") { return m.horn }
+        return m.skin
+    }
+    match role_of(tag) {
+        1u32 => m.plate,
+        2u32 => m.membrane,
+        3u32 => m.horn,
+        4u32 => m.tooth,
+        5u32 => m.iris,
+        6u32 => m.pupil,
+        _ => m.skin,
+    }
+}
+
+priv fn dress_object(o: baku.Obj, m: GuardMats) needs { baku.Baku } fails { baku.BaError } {
+    let nm = o.name()?
+    let slots = o.material_slots()?
+    if slots.len() == 0 {
+        let _ = o.mat(pick_mat(nm, m))?
+        return
+    }
+    for i in 0..slots.len() {
+        let slot = slots.get_cloned(i) ?? .None
+        let tag = match slot {
+            .Some(sm) => {
+                let sn = sm.name()?
+                "${nm} ${sn}"
+            }
+            .None => nm.clone(),
+        }
+        let _ = o.set_material_slot(i.to_u32(), pick_mat(tag, m))?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Studio sweep, lights, camera (same as emberclaw/breath clay look)
+// ---------------------------------------------------------------------------
+
+priv fn build_sweep(s: baku.Scene, mat: baku.Mat) -> baku.Obj needs { baku.Baku } fails { baku.BaError } {
+    let ys: Vec<f32> = []
+    let zs: Vec<f32> = []
+    ys.push(-8.0)
+    zs.push(0.0)
+    ys.push(3.5)
+    zs.push(0.0)
+    for i in 1..=12 {
+        let a = i.to_f32() * (1.5707963 / 12.0)
+        ys.push(3.5 + 1.5 * std.f32.sin(a))
+        zs.push(1.5 - 1.5 * std.f32.cos(a))
+    }
+    ys.push(5.0)
+    zs.push(200.0)
+    let xyz: Vec<f32> = []
+    for j in 0..ys.len() {
+        xyz.push(-500.0)
+        xyz.push(ys[j])
+        xyz.push(zs[j])
+        xyz.push(500.0)
+        xyz.push(ys[j])
+        xyz.push(zs[j])
+    }
+    let idx: Vec<u32> = []
+    for j in 0..(ys.len() - 1) {
+        let a = (j * 2).to_u32()
+        let b = a + 1
+        let c = a + 3
+        let d = a + 2
+        idx.push(a)
+        idx.push(b)
+        idx.push(c)
+        idx.push(a)
+        idx.push(c)
+        idx.push(d)
+    }
+    let sweep = s.mesh("Studio Sweep", xyz.view_of(), idx.view_of())?
+    let _ = sweep.smooth(80.0)?.mat(mat)?
+    sweep
+}
+
+priv fn area_lamp(s: baku.Scene, energy: f32, side: f32, eye: [f32; 3], aim: [f32; 3], rgb: [f32; 3]) needs { baku.Baku } fails { baku.BaError } {
+    let lamp = s.light(baku.area(energy, side)
+        .at(eye[0], eye[1], eye[2])
+        .look_at(aim[0], aim[1], aim[2])
+        .color(rgb[0], rgb[1], rgb[2]))?
+    let _ = lamp.hide_from_camera()?
+}
+
+priv fn build_lights(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    area_lamp(s, 228.0, 1.35, [2.7, -2.4, 3.9], [0.05, -0.05, 0.76], [1.0, 193.0 / 228.0, 157.0 / 228.0])?
+    area_lamp(s, 167.0, 3.1, [-1.2, -4.0, 1.7], [0.0, 0.0, 0.72], [103.0 / 167.0, 132.0 / 167.0, 1.0])?
+    area_lamp(s, 570.0, 1.64, [2.3, 3.3, 2.3], [0.0, 0.45, 0.86], [340.0 / 570.0, 415.0 / 570.0, 1.0])?
+    area_lamp(s, 90.0, 1.41, [-2.9, 2.6, 1.5], [0.0, 0.4, 0.55], [1.0, 64.0 / 90.0, 40.0 / 90.0])?
+}
+
+priv fn add_hero_camera(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    let eye: [f32; 3] = [4.10, -2.08, 0.87]
+    let aim: [f32; 3] = [0.0, 0.325, 0.758]
+    let focus_pt: [f32; 3] = [0.18, -0.25, 0.66]
+    let dx = aim[0] - eye[0]
+    let dy = aim[1] - eye[1]
+    let dz = aim[2] - eye[2]
+    let len = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+    let focus_m = ((focus_pt[0] - eye[0]) * dx + (focus_pt[1] - eye[1]) * dy + (focus_pt[2] - eye[2]) * dz) / len
+    let cam = baku.camera(45.0)
+        .at(eye[0], eye[1], eye[2])
+        .look_at(aim[0], aim[1], aim[2])
+        .dof(focus_m, 6.3)
+    s.shot(baku.Shot { frame: 0u32, name: "Emberclaw Hero", camera: cam })?
+    s.camera_ex(baku.CameraEx { sensor_fit: 2u32, sensor_x_mm: 36.0, sensor_y_mm: 24.0 })?
+}
+
+priv fn configure_look(s: baku.Scene, studio_mat: baku.Mat) needs { baku.Baku } fails { baku.BaError } {
+    let _sweep = build_sweep(s, studio_mat)?
+    build_lights(s)?
+    add_hero_camera(s)?
+    s.sky(0.008, 0.012, 0.020)?
+    s.color_config(baku.ColorConfig { view_transform: "AgX", look: "", exposure: 0.0, gamma: 1.0 })?
+    s.glare(baku.GlareConfig { enabled: 1u32, threshold: 1.45, mix: 0.0, size: 6u32, intensity: 0.045, tint: [1.0, 1.0, 1.0] })?
+    s.render_settings(baku.RenderSettings {
+        max_bounces: 6, diffuse_bounces: 3, glossy_bounces: 3, transmission_bounces: 2,
+        clamp_indirect: 4.0, adaptive_threshold: 0.02,
+    })?
+}
+
+// ---------------------------------------------------------------------------
+// Mesh / shape-key helpers
+// ---------------------------------------------------------------------------
+
+priv fn same_u32(a: Vec<u32>, b: Vec<u32>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+priv fn max_delta(a: Vec<f32>, b: Vec<f32>) -> f32 {
+    if a.len() != b.len() { return 1000000.0 }
+    let m = 0.0f32
+    let n = a.len() / 3u64
+    for i in 0..n {
+        let k = i * 3u64
+        let dx = a[k] - b[k]
+        let dy = a[k + 1u64] - b[k + 1u64]
+        let dz = a[k + 2u64] - b[k + 2u64]
+        let d = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+        if d > m { m = d }
+    }
+    m
+}
+
+priv fn base_ids_of(base_objs: Vec<baku.Obj>) -> Vec<u32> {
+    let ids: Vec<u32> = []
+    for o in base_objs { ids.push(o.id) }
+    ids
+}
+
+priv fn delete_extras(s: baku.Scene, base_ids: Vec<u32>) needs { baku.Baku } fails { baku.BaError } {
+    let extras: Vec<baku.Obj> = []
+    for o in s.scene_objects()? {
+        let keep = false
+        for id in base_ids { if id == o.id { keep = true } }
+        if !keep { extras.push(o) }
+    }
+    for o in extras { s.object_remove(o)? }
+}
+
+/// Import an OBJ target in the native scene; Baku appends `.001` to duplicate
+/// object names. Verify counts/topology/order and add a shape key on each
+/// matching base object, then remove the target objects.
+priv fn add_import_key(s: baku.Scene, base_objs: Vec<baku.Obj>, path: str, key_name: str, skip_head: bool, max_delta_m: f32, expected: [str], strict: bool) -> u64 needs { baku.Baku } fails { baku.BaError } {
+    if path.is_empty() {
+        if strict {
+            baku.set_last_error("guard: required ${key_name} OBJ path is empty")
+            fail baku.BaError { status: baku.BA_INVALID_ARGUMENT }
+        }
+        return 0u64
+    }
+    let base_ids = base_ids_of(base_objs)
+    let loaded = try {
+        let _ = s.import_asset(path)?
+        true
+    } catch {
+        baku.BaError { .. } => false
+    }
+    if !loaded {
+        if strict {
+            baku.set_last_error("guard: failed to import required ${key_name} OBJ: ${path}")
+            fail baku.BaError { status: baku.BA_IO }
+        }
+        return 0u64
+    }
+    for nm in expected {
+        let base = s.find_object(nm)?
+        let target = s.find_object("${nm}.001")?
+        if base.is_none() || target.is_none() {
+            baku.set_last_error("guard: ${key_name} OBJ ${path} missing required group ${nm}")
+            fail baku.BaError { status: baku.BA_ENGINE }
+        }
+    }
+    if strict && expected.len() > 1u64 {
+        // Fixed/parts families must cover every current base part, not only
+        // today's hard-coded list; this catches newly added wing_* objects.
+        for o in base_objs {
+            let nm = o.name()?
+            if nm != "body" {
+                let target = s.find_object("${nm}.001")?
+                if target.is_none() {
+                    baku.set_last_error("guard: ${key_name} OBJ ${path} missing base group ${nm}")
+                    fail baku.BaError { status: baku.BA_ENGINE }
+                }
+            }
+        }
+    }
+    let added = 0u64
+    for o in base_objs {
+        let name = o.name()?
+        if skip_head && is_head_name(name) { continue }
+        let maybe = s.find_object("${name}.001")?
+        match maybe {
+            .None => ()
+            .Some(t) => {
+                let a = o.read_mesh()?
+                let b = t.read_mesh()?
+                let same_counts = a.info.points == b.info.points
+                    && a.info.faces == b.info.faces
+                    && a.info.corners == b.info.corners
+                    && a.info.triangles == b.info.triangles
+                let same_topo = same_counts
+                    && same_u32(a.face_offsets, b.face_offsets)
+                    && same_u32(a.corner_points, b.corner_points)
+                    && same_u32(a.triangles, b.triangles)
+                if !same_topo {
+                    baku.set_last_error("guard: topology mismatch for ${name} in ${path}; shape key ${key_name} not created")
+                    fail baku.BaError { status: baku.BA_ENGINE }
+                }
+                let d = max_delta(a.positions, b.positions)
+                if d > max_delta_m {
+                    baku.set_last_error("guard: vertex order/displacement mismatch for ${name} in ${path} (max ${d} m)")
+                    fail baku.BaError { status: baku.BA_ENGINE }
+                }
+                // Identical groups need no shape key (keeps flick to tail_5/tail_6).
+                if d > 0.0000001f32 {
+                    let _ = o.shape_key(key_name, b.positions)?
+                    added += 1u64
+                }
+            }
+        }
+    }
+    delete_extras(s, base_ids)?
+    if strict && added == 0u64 {
+        baku.set_last_error("guard: required ${key_name} OBJ ${path} produced no nonzero shape keys")
+        fail baku.BaError { status: baku.BA_ENGINE }
+    }
+    added
+}
+
+priv fn add_xf_key(s: baku.Scene, names: [str], key_name: str, xf: Aff) -> u64 needs { baku.Baku } fails { baku.BaError } {
+    let added = 0u64
+    for nm in names {
+        let maybe = s.find_object(nm)?
+        match maybe {
+            .None => ()
+            .Some(o) => {
+                let m = o.read_mesh()?
+                let pos = xf_points(xf, m.positions)
+                let _ = o.shape_key(key_name, pos)?
+                added += 1u64
+            }
+        }
+    }
+    added
+}
+
+priv fn set_named_weight(s: baku.Scene, names: [str], key_name: str, w: f32) needs { baku.Baku } fails { baku.BaError } {
+    for nm in names {
+        let maybe = s.find_object(nm)?
+        match maybe {
+            .None => ()
+            .Some(o) => {
+                let ks = o.shape_keys()?
+                if ks.contains(key_name) { let _ = o.set_shape_key(key_name, w)? }
+            }
+        }
+    }
+}
+
+priv fn key_named_weight(s: baku.Scene, names: [str], key_name: str, frame: u32, w: f32) needs { baku.Baku } fails { baku.BaError } {
+    for nm in names {
+        let maybe = s.find_object(nm)?
+        match maybe {
+            .None => ()
+            .Some(o) => {
+                let ks = o.shape_keys()?
+                if ks.contains(key_name) { let _ = o.key_shape_key_named(key_name, frame, w)? }
+            }
+        }
+    }
+}
+
+/// Key an available morph on every imported object, including future wing_*.
+priv fn key_all_named_weight(s: baku.Scene, objs: Vec<baku.Obj>, key_name: str, frame: u32, w: f32) needs { baku.Baku } fails { baku.BaError } {
+    for o in objs {
+        let ks = o.shape_keys()?
+        if ks.contains(key_name) { let _ = o.key_shape_key_named(key_name, frame, w)? }
+    }
+}
+
+priv fn zero_keys(o: baku.Obj) needs { baku.Baku } fails { baku.BaError } {
+    let ks = o.shape_keys()?
+    for k in ["Inspired", "GuardLeft", "GuardRight", "GuardFlick", "GazeA", "GazeB", "JawOpen", "Blink"] {
+        if ks.contains(k) { let _ = o.set_shape_key(k, 0.0)? }
+    }
+}
+
+/// Apply a rigid head-pose transform (location + XYZ Euler) to every head
+/// group object. delta = head_pose * head_f0^-1; its linear part is a pure
+/// rotation because the film's non-uniform head scale cancels.
+priv fn apply_head_pose(s: baku.Scene, dyaw: f32, dpitch: f32, droll: f32, shift_x: f32) needs { baku.Baku } fails { baku.BaError } {
+    let delta = head_delta(hyaw0() + dyaw, hpitch0() + dpitch, hroll0() + droll)
+    let tx = delta.t[0] + shift_x
+    let eul = m_euler_xyz(delta.r)
+    let names: [str] = ["head", "jaw", "teeth_head", "teeth_jaw", "horns", "eye_iris_r", "eye_iris_l", "pupil_r", "pupil_l", "eyelids"]
+    for nm in names {
+        let maybe = s.find_object(nm)?
+        match maybe {
+            .None => ()
+            .Some(o) => {
+                let _ = o.at(tx, delta.t[1], delta.t[2])?
+                let _ = o.rot(eul[0], eul[1], eul[2])?
+            }
+        }
+    }
+}
+
+priv fn key_head_pose(s: baku.Scene, frame: u32, dyaw: f32, dpitch: f32, droll: f32, shift_x: f32) needs { baku.Baku } fails { baku.BaError } {
+    let delta = head_delta(hyaw0() + dyaw, hpitch0() + dpitch, hroll0() + droll)
+    let tx = delta.t[0] + shift_x
+    let eul = m_euler_xyz(delta.r)
+    let names: [str] = ["head", "jaw", "teeth_head", "teeth_jaw", "horns", "eye_iris_r", "eye_iris_l", "pupil_r", "pupil_l", "eyelids"]
+    for nm in names {
+        let maybe = s.find_object(nm)?
+        match maybe {
+            .None => ()
+            .Some(o) => {
+                let _ = o.key_loc(frame, tx, delta.t[1], delta.t[2])?
+                let _ = o.key_rot(frame, eul[0], eul[1], eul[2])?
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Guard / breathing timing (12 s, 30 fps; localized cues, periodic breathing)
+// ---------------------------------------------------------------------------
+
+const ALL_BASE_GROUPS: [str; 33] = [
+    "torso_plates", "thigh_scutes", "neck_plates", "head", "jaw", "teeth_head",
+    "teeth_jaw", "horns", "eye_iris_r", "eye_iris_l", "pupil_r", "pupil_l",
+    "eyelids", "wing_r_bones", "wing_r_membrane", "wing_leading_web_r",
+    "wing_r_claws", "wing_l_bones", "wing_l_membrane", "wing_leading_web_l",
+    "wing_l_claws", "leg_r", "leg_l", "leg_claws_r", "leg_claws_l",
+    "tail_0", "tail_1", "tail_2", "tail_3", "tail_4", "tail_5", "tail_6", "body",
+]
+const EYE_GROUPS: [str; 4] = ["eye_iris_r", "eye_iris_l", "pupil_r", "pupil_l"]
+const JAW_GROUPS: [str; 2] = ["jaw", "teeth_jaw"]
+const LID_GROUPS: [str; 1] = ["eyelids"]
+const TAIL_GROUPS: [str; 7] = ["tail_0", "tail_1", "tail_2", "tail_3", "tail_4", "tail_5", "tail_6"]
+const BODY_WEIGHT_GROUPS: [str; 26] = [
+    "torso_plates", "thigh_scutes", "neck_plates", "head", "jaw", "teeth_head",
+    "teeth_jaw", "horns", "eye_iris_r", "eye_iris_l", "pupil_r", "pupil_l",
+    "eyelids", "wing_r_bones", "wing_r_membrane", "wing_leading_web_r",
+    "wing_r_claws", "wing_l_bones", "wing_l_membrane", "wing_leading_web_l",
+    "wing_l_claws", "leg_r", "leg_l", "leg_claws_r", "leg_claws_l", "body",
+]
+const CREATURE_PARTS: [str; 32] = [
+    "torso_plates", "thigh_scutes", "neck_plates", "head", "jaw", "teeth_head",
+    "teeth_jaw", "horns", "eye_iris_r", "eye_iris_l", "pupil_r", "pupil_l",
+    "eyelids", "wing_r_bones", "wing_r_membrane", "wing_leading_web_r",
+    "wing_r_claws", "wing_l_bones", "wing_l_membrane", "wing_leading_web_l",
+    "wing_l_claws", "leg_r", "leg_l", "leg_claws_r", "leg_claws_l",
+    "tail_0", "tail_1", "tail_2", "tail_3", "tail_4", "tail_5", "tail_6",
+]
+
+priv fn ease_in_out(x: f32) -> f32 {
+    let u = std.f32.clamp(x, 0.0, 1.0)
+    u * u * (3.0 - 2.0 * u)
+}
+
+/// Film gesture: ease in, hold until release, ease out (zero at ends).
+priv fn gesture(t: f32, start: f32, rise: f32, release: f32, fall: f32) -> f32 {
+    ease_in_out((t - start) / rise) * (1.0 - ease_in_out((t - release) / fall))
+}
+
+/// Three asymmetric breaths per loop, with smooth low-frequency phase
+/// modulation and a second harmonic to avoid a metronomic inhale/exhale.
+priv fn breath_phase(t: f32) -> f32 {
+    let p = 6.28318530717959 * t / GUARD_CYCLE
+    3.0 * p + 0.16 * std.f32.sin(p - 0.50)
+}
+
+priv fn breath_weight(t: f32) -> f32 {
+    let q = breath_phase(t)
+    std.f32.clamp(0.50 + 0.36 * std.f32.sin(q) + 0.04 * std.f32.sin(2.0 * q - 0.40), 0.10, 0.90)
+}
+
+/// Uneven focal holds; gazeA is left/near (negative yaw), gazeB is up/right.
+priv fn glance_eye_weights(t: f32) -> [f32; 2] {
+    let a = gesture(t, 0.90, 0.12, 1.95, 0.35)
+    let b = gesture(t, 4.55, 0.15, 6.20, 0.55)
+    let c = gesture(t, 9.25, 0.10, 9.85, 0.24)
+    [a, std.f32.clamp(b + c, 0.0, 1.0)]
+}
+
+/// Eye-led yaw; pitch settles after yaw and roll follows the turn. A few tiny
+/// later corrections plus respiration keep the posture alive without rocking.
+priv fn head_deltas(t: f32) -> [f32; 3] {
+    let ya = gesture(t, 1.066667, 0.48, 2.00, 0.66)
+    let yb = gesture(t, 4.716667, 0.58, 6.20, 0.82)
+    let yc = gesture(t, 9.416667, 0.40, 9.98, 0.48)
+    let pa = gesture(t, 1.200000, 0.66, 1.92, 0.80)
+    let pb = gesture(t, 4.850000, 0.78, 6.08, 0.94)
+    let pc = gesture(t, 9.550000, 0.50, 9.96, 0.56)
+    let ra = gesture(t, 1.300000, 0.64, 2.10, 0.84)
+    let rb = gesture(t, 4.950000, 0.70, 6.34, 0.90)
+    let rc = gesture(t, 9.650000, 0.46, 10.08, 0.62)
+    let micro_a = gesture(t, 3.00, 0.12, 3.12, 0.24)
+    let micro_b = gesture(t, 7.18, 0.14, 7.32, 0.28)
+    let breath_tilt = 0.022 * std.f32.sin(breath_phase(t - 0.22))
+    [
+        -0.14 * ya + 0.10 * yb + 0.065 * yc + 0.012 * micro_a - 0.010 * micro_b,
+        0.040 * pa - 0.080 * pb + 0.025 * pc
+            + 0.010 * std.f32.sin(breath_phase(t - 0.22)),
+        0.16 * ra - 0.11 * rb + 0.075 * rc + breath_tilt,
+    ]
+}
+
+/// Slow continuous counter-shifting body weights, independent of focal events.
+priv fn guard_weights(t: f32) -> [f32; 2] {
+    let p = 6.28318530717959 * t / GUARD_CYCLE
+    let shift = 0.18 * std.f32.sin(p - 0.72) + 0.035 * std.f32.sin(2.0 * p + 0.31)
+    [0.22 - shift, 0.22 + shift]
+}
+
+/// Tail response follows the slow weight curve by 0.4 s; GuardFlick adds the
+/// same lag only to tail_5/tail_6, so the tip continues to trail the tail.
+priv fn flick_weight(t: f32) -> f32 {
+    let p = 6.28318530717959 * (t - 0.40) / GUARD_CYCLE
+    0.22 + 0.18 * std.f32.sin(p - 0.72) + 0.035 * std.f32.sin(2.0 * p + 0.31)
+}
+
+/// Guard stays calm with a closed mouth; teeth remain tucked.
+priv fn jaw_weight(t: f32) -> f32 {
+    let _ = t
+    0.0
+}
+
+/// Fast close / short hold / softer reopen blinks (film-like 80-90 ms close,
+/// 150-200 ms reopen) at varied focus transitions and calm intervals.
+priv fn blink_weight(t: f32) -> f32 {
+    let b1 = gesture(t, 0.62, 0.075, 0.72, 0.170)
+    let b2 = gesture(t, 3.48, 0.085, 3.60, 0.185)
+    let b3 = gesture(t, 6.72, 0.080, 6.83, 0.175)
+    let b4 = gesture(t, 8.32, 0.090, 8.44, 0.200)
+    let b5 = gesture(t, 11.00, 0.080, 11.12, 0.180)
+    std.f32.clamp(b1 + b2 + b3 + b4 + b5, 0.0, 1.0)
+}
+
+/// All loop channels at time t (seconds): breathing, guard L/R weight, tail
+/// flick, two eye glances, head yaw/pitch/roll, jaw and blink.
+priv fn loop_channels(t: f32) -> [f32; 11] {
+    let gw = guard_weights(t)
+    let eye = glance_eye_weights(t)
+    let hd = head_deltas(t)
+    [
+        breath_weight(t), gw[0], gw[1], flick_weight(t),
+        eye[0], eye[1], hd[0], hd[1], hd[2], jaw_weight(t), blink_weight(t),
+    ]
+}
+
+/// Mathematical loop-seam assertion: channels agree at cycle boundaries and
+/// their one-sided derivatives agree (C1); the final rendered sample is
+/// intentionally one frame before wrap and is not forced to a neutral pose.
+priv fn verify_loop_seam(frames: u32, fps: u32) -> [f32; 2] needs { baku.Baku } fails { baku.BaError } {
+    // Large enough to keep f32 trig roundoff below the seam-velocity budget.
+    let eps = 0.001f32
+    let cycle = GUARD_CYCLE
+    let v0 = loop_channels(0.0)
+    let vT = loop_channels(cycle)
+    let v_in = loop_channels(eps)
+    let v_before = loop_channels(cycle - eps)
+    let v_neg = loop_channels(-eps)
+    let v_after = loop_channels(cycle + eps)
+    let worst_pose = 0.0f32
+    let worst_deriv = 0.0f32
+    for i in 0..11u64 {
+        let pose_err = std.f32.abs(v0[i] - vT[i])
+        if pose_err > worst_pose { worst_pose = pose_err }
+        let d = std.f32.max(
+            std.f32.abs((v_in[i] - v0[i]) / eps - (v0[i] - v_neg[i]) / eps),
+            std.f32.abs((vT[i] - v_before[i]) / eps - (v_after[i] - vT[i]) / eps),
+        )
+        if d > worst_deriv { worst_deriv = d }
+    }
+    if worst_pose > 0.0000001f32 {
+        baku.set_last_error("guard loop seam FAILED: cycle boundary mismatch (worst ${worst_pose})")
+        fail baku.BaError { status: baku.BA_ENGINE }
+    }
+    if worst_deriv > 0.001f32 {
+        baku.set_last_error("guard loop seam FAILED: one-sided velocity mismatch (worst ${worst_deriv})")
+        fail baku.BaError { status: baku.BA_ENGINE }
+    }
+    [worst_pose, worst_deriv]
+}
+
+/// Asset-free timing gate: count distinct moving systems and breathing peaks.
+priv fn verify_timing_only(frames: u32, fps: u32) needs { baku.Baku } fails { baku.BaError } {
+    if frames != 360u32 || fps != 30u32 {
+        baku.set_last_error("guard timing gate expects frames=360 fps=30")
+        fail baku.BaError { status: baku.BA_INVALID_ARGUMENT }
+    }
+    let seam = verify_loop_seam(frames, fps)?
+    let active4_samples = 0u32
+    let breath_min = 1.0f32
+    let breath_max = 0.0f32
+    let movement_samples = 0u32
+    let breath_samples: Vec<f32> = []
+    for f in 0..frames {
+        let t = f.to_f32() / fps.to_f32()
+        let c = loop_channels(t)
+        let active = 0u32
+        if c[0] > 0.015 { active += 1u32 }
+        if std.f32.abs(c[1]) > 0.015 || std.f32.abs(c[2]) > 0.015 { active += 1u32 }
+        if std.f32.abs(c[3]) > 0.015 { active += 1u32 }
+        if std.f32.abs(c[4]) > 0.015 || std.f32.abs(c[5]) > 0.015 { active += 1u32 }
+        if std.f32.abs(c[6]) > 0.015 || std.f32.abs(c[7]) > 0.015 || std.f32.abs(c[8]) > 0.015 { active += 1u32 }
+        if std.f32.abs(c[10]) > 0.015 { active += 1u32 }
+        if active >= 4u32 { active4_samples += 1u32 }
+        if c[0] < breath_min { breath_min = c[0] }
+        if c[0] > breath_max { breath_max = c[0] }
+        if c[0] > 0.0 { movement_samples += 1u32 }
+        breath_samples.push(c[0])
+    }
+    let breath_peaks = 0u32
+    for f in 0..frames {
+        let prev = if f == 0u32 { frames - 1u32 } else { f - 1u32 }
+        let next = if f + 1u32 == frames { 0u32 } else { f + 1u32 }
+        if breath_samples[f] > breath_samples[prev] && breath_samples[f] >= breath_samples[next] {
+            breath_peaks += 1u32
+        }
+    }
+    if breath_peaks != 3u32 || breath_max - breath_min < 0.60 || active4_samples == 0u32 || movement_samples != frames {
+        baku.set_last_error("guard timing gate FAILED: expected 3 breaths and integrated motion")
+        fail baku.BaError { status: baku.BA_ENGINE }
+    }
+    let active4_pct = 100.0 * active4_samples.to_f32() / frames.to_f32()
+    let _ = dbg("guard timing gate OK: frames=${frames} fps=${fps} cycle=12.0 seam_pose=${seam[0]} seam_C1=${seam[1]} breaths=${breath_peaks} breath_range=${breath_min}..${breath_max} active4=${active4_samples}/${frames} (${active4_pct}%) sampled_lags_ms=eye_yaw:166.7 yaw_pitch:133.3 yaw_roll:233.3 weight_tail:400.0 respiration_head:220.0")
+}
+
+// ---------------------------------------------------------------------------
+// Pose / animation drivers
+// ---------------------------------------------------------------------------
+
+priv fn pose_params(pose: u32) -> [f32; 10] {
+    // [dyaw, dpitch, droll, gazeA, gazeB, jaw, blink, breath, guardL, guardR]
+    if pose == 0u32 { [ -0.14, 0.040, 0.16, 1.00, 0.00, 0.30, 0.00, 0.22, 1.00, 0.00 ] }
+    else if pose == 1u32 { [ 0.10, -0.080, -0.11, 0.00, 1.00, 0.18, 0.00, 0.18, 0.00, 1.00 ] }
+    else if pose == 2u32 { [ 0.02, 0.020, 0.24, 0.35, 0.00, 0.24, 0.00, 0.26, 0.25, 0.00 ] }
+    else { [ 0.0, 0.0, 0.0, 0.0, 0.0, 0.08, 1.00, 0.10, 0.0, 0.0 ] }
+}
+
+priv fn pose_name(pose: u32) -> str {
+    if pose == 0u32 { "gaze_left" }
+    else if pose == 1u32 { "gaze_right" }
+    else if pose == 2u32 { "tilt" }
+    else { "blink_closed" }
+}
+
+priv fn use_pose(s: baku.Scene, base_objs: Vec<baku.Obj>, pose: u32) needs { baku.Baku } fails { baku.BaError } {
+    for o in base_objs { zero_keys(o)? }
+    let p = pose_params(pose)
+    set_named_weight(s, ALL_BASE_GROUPS, "Inspired", p[7])?
+    set_named_weight(s, ALL_BASE_GROUPS, "GuardLeft", p[8])?
+    set_named_weight(s, ALL_BASE_GROUPS, "GuardRight", p[9])?
+    set_named_weight(s, EYE_GROUPS, "GazeA", p[3])?
+    set_named_weight(s, EYE_GROUPS, "GazeB", p[4])?
+    set_named_weight(s, JAW_GROUPS, "JawOpen", p[5])?
+    set_named_weight(s, LID_GROUPS, "Blink", p[6])?
+    // Other agent's body guard target shifts the torso/neck by +/-0.045 m in x;
+    // the head follows that root shift so nothing detaches at the neck.
+    apply_head_pose(s, p[0], p[1], p[2], 0.045 * (p[9] - p[8]))?
+}
+
+priv fn make_guard_keys(s: baku.Scene, base_objs: Vec<baku.Obj>, total_frames: u32, fps: u32, blink_only: bool) needs { baku.Baku } fails { baku.BaError } {
+    let t_end = total_frames.to_f32() / fps.to_f32()
+    // Breathing + guard body/parts keys, sampled every 4 frames; dense curves.
+    let f = 1u32
+    while f <= total_frames {
+        let t = (f - 1u32).to_f32() / fps.to_f32()
+        let bw = breath_weight(t)
+        let eye = glance_eye_weights(t)
+        let hd = head_deltas(t)
+        let jw = jaw_weight(t)
+        let bl = blink_weight(t)
+        let gw = guard_weights(t)
+        let tail_gw = guard_weights(t - 0.32)
+        let fw = flick_weight(t)
+        // Blink needs 1-frame sampling for quick close; key it every frame.
+        key_named_weight(s, LID_GROUPS, "Blink", f, bl)?
+        if !blink_only {
+            // Eye and head keys every frame preserve their sub-second offsets;
+            // breathing/weight/tail/jaw curves use every 4 frames.
+            {
+                key_named_weight(s, EYE_GROUPS, "GazeA", f, eye[0])?
+                key_named_weight(s, EYE_GROUPS, "GazeB", f, eye[1])?
+                let shift_x = 0.045 * (gw[1] - gw[0])
+                    - 0.012 * std.f32.sin(breath_phase(t - 0.22))
+                key_head_pose(s, f, hd[0], hd[1], hd[2], shift_x)?
+            }
+            if (f - 1u32) % 4u32 == 0u32 || f == total_frames {
+                key_all_named_weight(s, base_objs, "Inspired", f, bw)?
+                key_named_weight(s, BODY_WEIGHT_GROUPS, "GuardLeft", f, gw[0])?
+                key_named_weight(s, BODY_WEIGHT_GROUPS, "GuardRight", f, gw[1])?
+                key_named_weight(s, TAIL_GROUPS, "GuardLeft", f, tail_gw[0])?
+                key_named_weight(s, TAIL_GROUPS, "GuardRight", f, tail_gw[1])?
+                key_named_weight(s, ALL_BASE_GROUPS, "GuardFlick", f, fw)?
+                key_named_weight(s, JAW_GROUPS, "JawOpen", f, jw)?
+            }
+        }
+        f += 1u32
+    }
+    let _ = t_end
+}
+
+priv fn set_linear_interp_all(s: baku.Scene, objs: Vec<baku.Obj>, channels: [u32]) needs { baku.Baku } fails { baku.BaError } {
+    for o in objs {
+        for ch in channels { let _ = o.interp(ch, baku.Interp.Linear)? }
+    }
+}
+
+/// Compare Baku's combined body evaluation with the additive result of each
+/// input key in isolation before animation curves are installed.
+priv fn verify_combined_body(s: baku.Scene, fps: u32) -> f32 needs { baku.Baku } fails { baku.BaError } {
+    let maybe = s.find_object("body")?
+    let body = match maybe {
+        .None => {
+            baku.set_last_error("guard combined evaluation FAILED: body object missing")
+            fail baku.BaError { status: baku.BA_ENGINE }
+        }
+        .Some(o) => o,
+    }
+    let keys = body.shape_keys()?
+    if !keys.contains("Inspired") || !keys.contains("GuardLeft") || !keys.contains("GuardRight") {
+        baku.set_last_error("guard combined evaluation FAILED: body missing Inspired/GuardLeft/GuardRight")
+        fail baku.BaError { status: baku.BA_ENGINE }
+    }
+    let worst = 0.0f32
+    for frame in [49u32, 157u32, 289u32] {
+        s.frame(frame)?
+        let t = (frame - 1u32).to_f32() / fps.to_f32()
+        let bw = breath_weight(t)
+        let gw = guard_weights(t)
+        if bw < 0.10 || gw[0] < 0.015 || gw[1] < 0.015 {
+            baku.set_last_error("guard combined evaluation FAILED: selected frame lacks simultaneous morph weights")
+            fail baku.BaError { status: baku.BA_ENGINE }
+        }
+        let _ = body.set_shape_key("Inspired", 0.0)?
+        let _ = body.set_shape_key("GuardLeft", 0.0)?
+        let _ = body.set_shape_key("GuardRight", 0.0)?
+        let baseline = body.read_evaluated_mesh()?.positions
+        let expected: Vec<f32> = []
+        for i in 0..baseline.len() { expected.push(baseline[i]) }
+
+        let _ = body.set_shape_key("Inspired", bw)?
+        let solo_breath = body.read_evaluated_mesh()?.positions
+        for i in 0..expected.len() { expected[i] += solo_breath[i] - baseline[i] }
+        let _ = body.set_shape_key("Inspired", 0.0)?
+
+        let _ = body.set_shape_key("GuardLeft", gw[0])?
+        let solo_left = body.read_evaluated_mesh()?.positions
+        for i in 0..expected.len() { expected[i] += solo_left[i] - baseline[i] }
+        let _ = body.set_shape_key("GuardLeft", 0.0)?
+
+        let _ = body.set_shape_key("GuardRight", gw[1])?
+        let solo_right = body.read_evaluated_mesh()?.positions
+        for i in 0..expected.len() { expected[i] += solo_right[i] - baseline[i] }
+        let _ = body.set_shape_key("GuardRight", 0.0)?
+
+        let _ = body.set_shape_key("Inspired", bw)?
+        let _ = body.set_shape_key("GuardLeft", gw[0])?
+        let _ = body.set_shape_key("GuardRight", gw[1])?
+        let combined = body.read_evaluated_mesh()?.positions
+        let additive_err = max_delta(expected, combined)
+        let changed = max_delta(baseline, combined)
+        if changed < 0.0001f32 || additive_err > 0.0001f32 {
+            baku.set_last_error("guard combined evaluation FAILED at frame ${frame}: changed=${changed} additive_err=${additive_err}")
+            fail baku.BaError { status: baku.BA_ENGINE }
+        }
+        if additive_err > worst { worst = additive_err }
+    }
+    let _ = body.set_shape_key("Inspired", 0.0)?
+    let _ = body.set_shape_key("GuardLeft", 0.0)?
+    let _ = body.set_shape_key("GuardRight", 0.0)?
+    s.frame(1u32)?
+    worst
+}
+
+/// After key insertion, sample Baku's animation evaluator and ensure the
+/// three independently keyed body channels produce a non-rest evaluated mesh.
+priv fn verify_animated_body(s: baku.Scene, fps: u32) -> f32 needs { baku.Baku } fails { baku.BaError } {
+    let maybe = s.find_object("body")?
+    let body = match maybe {
+        .None => {
+            baku.set_last_error("guard animation evaluation FAILED: body object missing")
+            fail baku.BaError { status: baku.BA_ENGINE }
+        }
+        .Some(o) => o,
+    }
+    let base = body.read_mesh()?.positions
+    let smallest_change = 1000000.0f32
+    for frame in [49u32, 157u32, 289u32] {
+        s.frame(frame)?
+        let t = (frame - 1u32).to_f32() / fps.to_f32()
+        let bw = breath_weight(t)
+        let gw = guard_weights(t)
+        let evaluated = body.read_evaluated_mesh()?.positions
+        let changed = max_delta(base, evaluated)
+        if bw < 0.10 || gw[0] < 0.015 || gw[1] < 0.015 || changed < 0.0001f32 {
+            baku.set_last_error("guard animation evaluation FAILED at frame ${frame}: simultaneous weights did not move body (delta=${changed})")
+            fail baku.BaError { status: baku.BA_ENGINE }
+        }
+        if changed < smallest_change { smallest_change = changed }
+    }
+    smallest_change
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
+pub fn run(s: baku.Scene) needs { baku.Baku, std.sys.Fs } fails { baku.BaError } {
+    let family = baku.arg_str("family", "legacy")
+    let v4_root = baku.arg_str("v4_root", "/tmp/opencode/draco-v4")
+    let use_v4 = family == "v4"
+    let fixed_default = if use_v4 { "${v4_root}/emberclaw.obj" } else { DEFAULT_FIXED }
+    let body_default = if use_v4 { "${v4_root}/body.obj" } else { DEFAULT_BODY }
+    let fixed_path = baku.arg_str("fixed", fixed_default)
+    let body_path = baku.arg_str("body", body_default)
+    let inspired_fixed = baku.arg_str("inspired_fixed", if use_v4 { "${v4_root}/emberclaw-inspired.obj" } else { DEFAULT_INSPIRED_FIXED })
+    let inspired_body = baku.arg_str("inspired_body", if use_v4 { "${v4_root}/inspired.obj" } else { DEFAULT_INSPIRED_BODY })
+    let guard_left_body = baku.arg_str("guard_left_body", if use_v4 { "${v4_root}/guard-left.obj" } else { DEFAULT_GUARD_LEFT_BODY })
+    let guard_left_parts = baku.arg_str("guard_left_parts", if use_v4 { "${v4_root}/guard-left-parts.obj" } else { DEFAULT_GUARD_LEFT_PARTS })
+    let guard_right_body = baku.arg_str("guard_right_body", if use_v4 { "${v4_root}/guard-right.obj" } else { DEFAULT_GUARD_RIGHT_BODY })
+    let guard_right_parts = baku.arg_str("guard_right_parts", if use_v4 { "${v4_root}/guard-right-parts.obj" } else { DEFAULT_GUARD_RIGHT_PARTS })
+    let guard_flick_parts = baku.arg_str("guard_flick_parts", if use_v4 { "${v4_root}/guard-flick-parts.obj" } else { DEFAULT_GUARD_FLICK_PARTS })
+    let palette_path = baku.arg_str("palette", DEFAULT_PALETTE)
+    let mode = baku.arg_str("mode", "poses")
+    let out_dir = baku.arg_str("out_dir", if use_v4 { "/tmp/opencode/draco-baku/renders/guard-v4-poses" } else { DEFAULT_OUT_DIR })
+    let out_mp4 = baku.arg_str("out", if use_v4 { "/tmp/opencode/draco-baku/renders/guard-v4.mp4" } else { DEFAULT_OUT_MP4 })
+    let clay = baku.arg_bool("clay", true)
+    let width = baku.arg_u32("width", 480u32)
+    let height = baku.arg_u32("height", 270u32)
+    let spp = baku.arg_u32("spp", 16u32)
+    let device = baku.arg_str("device", "CPU")
+    let dry = baku.arg_bool("dry", false)
+    let fps = baku.arg_u32("fps", 30u32)
+    let frames = baku.arg_u32("frames", 360u32)
+    let max_delta_m = baku.arg_f32("max_delta", 1.0)
+    let teeth_tuck = baku.arg_f32("teeth_tuck", 0.005f32)
+
+    if mode == "timing" {
+        verify_timing_only(frames, fps)?
+        return
+    }
+
+    let _ = s.import_asset(fixed_path)?
+    let _ = s.import_asset(body_path)?
+    let base_objs = s.scene_objects()?
+    let base_ids = base_ids_of(base_objs)
+    let studio_mat = if clay {
+        let mats = make_materials(s, true, palette_path)?
+        for o in base_objs { dress_object(o, mats)? }
+        mats.studio
+    } else {
+        // Copper palette lives in the independent sibling file copper.blood.
+        let cp = draconarium.studies.baku.copper.apply(s, base_objs)?
+        // Pupil-linked catchlights (copper v3 helper; two small area lamps
+        // light-linked to pupil_r/pupil_l only; body lighting is unchanged).
+        let _ = draconarium.studies.baku.copper.add_eye_lights(s)?
+        cp.studio
+    }
+
+    // Breathing morph keys from inspired targets (32 fixed + body).
+    let b1 = add_import_key(s, base_objs, inspired_body, "Inspired", false, max_delta_m, ["body"], use_v4)?
+    let b2 = add_import_key(s, base_objs, inspired_fixed, "Inspired", false, max_delta_m, CREATURE_PARTS, use_v4)?
+    // Optional guard body + companions for the two weight/tail/leg/wing gestures.
+    let glb = add_import_key(s, base_objs, guard_left_body, "GuardLeft", true, max_delta_m, ["body"], use_v4)?
+    let glp = add_import_key(s, base_objs, guard_left_parts, "GuardLeft", true, max_delta_m, CREATURE_PARTS, use_v4)?
+    let grb = add_import_key(s, base_objs, guard_right_body, "GuardRight", true, max_delta_m, ["body"], use_v4)?
+    let grp = add_import_key(s, base_objs, guard_right_parts, "GuardRight", true, max_delta_m, CREATURE_PARTS, use_v4)?
+    // Tail-tip lag companion target (tail_5/tail_6 only; optional).
+    let gfl = add_import_key(s, base_objs, guard_flick_parts, "GuardFlick", true, max_delta_m, CREATURE_PARTS, use_v4)?
+
+    // Head-relative shape keys (exact film pivots; no detached pieces).
+    let _ = add_xf_key(s, ["jaw", "teeth_jaw"], "JawOpen", jaw_extra(0.080))?
+    let _ = add_xf_key(s, ["eyelids"], "Blink", blink_extra(1.72))?
+    let _ = add_xf_key(s, ["eye_iris_r", "pupil_r"], "GazeA", gaze_extra(1.0, 1.0, 0.0, 0.0))?
+    let _ = add_xf_key(s, ["eye_iris_l", "pupil_l"], "GazeA", gaze_extra(-1.0, 1.0, 0.0, 0.0))?
+    let _ = add_xf_key(s, ["eye_iris_r", "pupil_r"], "GazeB", gaze_extra(1.0, 0.0, 1.0, 0.0))?
+    let _ = add_xf_key(s, ["eye_iris_l", "pupil_l"], "GazeB", gaze_extra(-1.0, 0.0, 1.0, 0.0))?
+    // Closed-mouth guard: tuck both teeth meshes a few mm toward mouth back
+    // so no upper tooth tip pierces the lip/nostril area (clay or copper).
+    let tuck_key = add_xf_key(s, ["teeth_head", "teeth_jaw"], "TeethTuck", teeth_tuck_aff(teeth_tuck))?
+    set_named_weight(s, ["teeth_head", "teeth_jaw"], "TeethTuck", 1.0)?
+    // New Baku shape keys start at curval 1; neutralise the animated keys so
+    // the tuck assertion reads rest + TeethTuck only (dry mode stays neutral).
+    for o in base_objs { zero_keys(o)? }
+    let tuck_measured = verify_teeth_tuck(s, teeth_tuck)?
+    let _ = dbg("guard keys: breath_fixed=${b2} breath_body=${b1} guardL_body=${glb} guardL_parts=${glp} guardR_body=${grb} guardR_parts=${grp} guard_flick=${gfl} teeth_tuck_keys=${tuck_key} teeth_tuck_m=${teeth_tuck} teeth_tuck_applied=${tuck_measured} clay=${clay}")
+    let seam = verify_loop_seam(frames, fps)?
+    let _ = dbg("guard loop seam OK: channels=11 boundary_err=${seam[0]} C1_error=${seam[1]} t_last=${(frames - 1u32).to_f32() / fps.to_f32()}s cycle=12.0s frames=${frames} fps=${fps}")
+
+    configure_look(s, studio_mat)?
+    s.fps(fps)?
+    s.frame_range(1i32, frames.to_i32())?
+    s.frame(1u32)?
+    let film = baku.Film { width, height, samples: spp, device, engine: "CYCLES", shutter: 0.0, denoise: true }
+    if mode == "poses" {
+        if dry {
+            s.lint()?
+            return
+        }
+        try { std.sys.Fs.make_dir_all(out_dir)? } catch { std.sys.IoError { .. } => () }
+        let i = 0u32
+        while i < 4u32 {
+            use_pose(s, base_objs, i)?
+            let p = "${out_dir}/${pose_name(i)}.png"
+            s.render(film, p, 0u32)?
+            i += 1u32
+        }
+        s.lint()?
+        return
+    }
+
+    // Full 12 s timeline; frame 360 samples 359/30 s, never a duplicate endpoint.
+    let combined_err = verify_combined_body(s, fps)?
+    make_guard_keys(s, base_objs, frames, fps, false)?
+    set_linear_interp_all(s, base_objs, [1u32, 2u32, 4u32])?
+    let animated_change = verify_animated_body(s, fps)?
+    let _ = dbg("guard evaluated body OK: channels=Inspired+GuardLeft+GuardRight frames=49,157,289 additive_error=${combined_err} min_animated_delta=${animated_change}")
+    let _ = base_ids
+    if dry {
+        s.lint()?
+        return
+    }
+    s.render_video(film, out_mp4, baku.RenderVideoOptions {
+        start_frame: 1u32,
+        end_frame: frames,
+        step: 1u32,
+        fps_num: fps,
+        fps_den: 1u32,
+        preset: baku.BA_VIDEO_PREVIEW,
+        format: baku.BA_SEQ_PNG,
+        overwrite: true,
+        denoise: true,
+        log_progress: true,
+    })?
+    s.lint()?
+}

@@ -1,0 +1,400 @@
+/// Command-line entry for the Emberclaw body study.
+///
+/// Default run writes the rest-pose continuous torso+neck+shoulders+arms shell
+/// to `/tmp/opencode/draco-parts/body.obj` as a single OBJ object `body`
+/// (triangular faces, positive 1-based indices, Y up, +Z toward the head).
+/// `--out PATH` redirects the output anywhere; `--breath`, `--weight` and
+/// `--chest` sample the inspired pose; `--inspired PATH` additionally writes
+/// the full inspired mesh from the same rest sampling (coherent topology).
+/// `--companion PATH` writes the fixed-parts companion OBJ for the full
+/// inspired pose from `--source` (`emberclaw.obj` by default), sculpting all
+/// wing_* objects before deriving the pose, dragging head,
+/// eyes, jaw, teeth, horns and eyelids rigidly by the head-pivot displacement,
+/// torso/neck plates by `pose_torso_point`, and leaving every other group fixed.
+/// `--guard-dir DIR` writes the two acting guard morphs into DIR: bodies
+/// guard-left.obj / guard-right.obj (same topology/order as body.obj) and
+/// fixed-parts guard-left-parts.obj / guard-right-parts.obj plus the tail-tip
+/// target guard-flick-parts.obj (32 groups from --source).
+/// Only the explicitly requested path(s) are written.
+namespace emberclaw.cli
+
+const DEFAULT_OUT: str = "/tmp/opencode/draco-parts/body.obj"
+const DEFAULT_SOURCE: str = "/tmp/opencode/draco-parts/emberclaw.obj"
+
+const USAGE: str = r#"emberclaw — continuous Emberclaw torso/neck/shoulders/arms shell (Blood, SDF + indexed MT isosurface)
+
+usage:
+  emberclaw [options]
+
+options:
+  --out PATH        OBJ output path (default /tmp/opencode/draco-parts/body.obj)
+  --breath F        inspiration amount 0..1 (default 0 = rest pose)
+  --weight F        lateral weight shift of torso/neck in metres, -0.5..0.5 (default 0)
+  --chest F         ribcage girth factor, 0.5..1.5 (default 1.0 = approved)
+  --inspired PATH   also write the full inspired pose (breath=1, same weight) to PATH
+  --companion PATH  also write the companion fixed-parts OBJ for the full inspired
+                    pose (inspired_pose(weight), breath=1, chest=1) to PATH:
+                    head, face, eyes, jaw, teeth, horns and eyelids move rigidly by
+                    pose_head_delta; torso_plates and neck_plates follow
+                    pose_torso_point; all other groups stay byte-identical. Faces,
+                    UVs and indices are preserved verbatim.
+  --source PATH     fixed-parts source OBJ for --companion / --guard-dir
+                    (default /tmp/opencode/draco-parts/emberclaw.obj)
+  --guard-dir DIR   also write the two acting guard morphs into DIR:
+                    guard-left.obj / guard-right.obj (bodies, respiratory rest,
+                    same topology/order as body.obj, wrists planted, upper neck
+                    faded to 0 at HEAD_PIVOT, smooth elbow flex, hind legs and
+                    plates follow, tail compensates to opposite sides on the
+                    floor; left wing settles slightly in guard-left) and
+                    guard-left-parts.obj / guard-right-parts.obj (32 groups from
+                    --source, head/eyes untouched) plus guard-flick-parts.obj
+                     (tail-tip-only flick target)
+  --family-dir DIR  sculpt --source into DIR/emberclaw.obj, then derive
+                    inspired/guard targets from that modified base. Source
+                    is read-only; output order and face indices are preserved.
+  --cell F          uniform sampling cell in metres, 0.01..0.12 (default 0.024)
+  --passes N        weighted Taubin smoothing passes, 0..16 (default 2)
+  -h, --help        print this help and exit 0
+
+output:
+  One OBJ object `o body`, `v` positions, `vn` normals and triangular
+  `f a//a b//b c//c` faces with positive 1-based indices. Metres, +Y up,
+  +Z toward the head. Both wrists sit at the exact approved wing_pts carpi
+  (0.526, 0.066, 0.512) and (-0.454, 0.066, 0.584); hands stay planted in
+  every pose. Head, membranes, finger spars, tail and hind legs are excluded.
+
+exit codes:
+  0  success or --help
+  1  mesh generation or I/O failure
+  2  bad usage"#
+
+struct Options {
+    out_path: str
+    inspired_path: str
+    has_inspired: bool
+    companion_path: str
+    has_companion: bool
+    source_path: str
+    has_source: bool
+    guard_dir: str
+    has_guard: bool
+    family_dir: str
+    breath: f32
+    weight: f32
+    chest: f32
+    cell: f32
+    passes: u64
+    help: bool
+    error: str
+}
+
+priv fn default_options() -> Options {
+    Options {
+        out_path: DEFAULT_OUT.clone()
+        inspired_path: ""
+        has_inspired: false
+        companion_path: ""
+        has_companion: false
+        source_path: DEFAULT_SOURCE.clone()
+        has_source: false
+        guard_dir: ""
+        has_guard: false
+        family_dir: ""
+        breath: 0.0
+        weight: 0.0
+        chest: 1.0
+        cell: 0.024
+        passes: 2u64
+        help: false
+        error: ""
+    }
+}
+
+priv fn parse_f64_or(text: str, fallback: f64) -> f64 {
+    let v: f64 = try {
+        std.num.parse_f64(text)?
+    } catch {
+        std.Malformed { .. } => fallback,
+    }
+    v
+}
+
+priv fn parse_args(args: [str]) -> Options {
+    let o = default_options()
+    let skip = false
+    for i in 0..args.len {
+        if skip {
+            skip = false
+        } else {
+            let a = args[i]
+            let takes_value = a == "--out" || a == "--inspired" || a == "--companion"
+                || a == "--source" || a == "--guard-dir" || a == "--breath" || a == "--weight"
+                || a == "--chest" || a == "--cell" || a == "--passes" || a == "--family-dir"
+            if takes_value {
+                if i + 1u64 >= args.len {
+                    o.error = "missing value for ${a}"
+                } else {
+                    skip = true
+                    let v = args[i + 1u64]
+                    if a == "--out" {
+                        o.out_path = v.clone()
+                    } else if a == "--inspired" {
+                        o.inspired_path = v.clone()
+                        o.has_inspired = true
+                    } else if a == "--companion" {
+                        o.companion_path = v.clone()
+                        o.has_companion = true
+                    } else if a == "--source" {
+                        o.source_path = v.clone()
+                        o.has_source = true
+                    } else if a == "--guard-dir" {
+                        o.guard_dir = v.clone()
+                        o.has_guard = true
+                    } else if a == "--family-dir" {
+                        o.family_dir = v.clone()
+                    } else if a == "--breath" {
+                        o.breath = parse_f64_or(v, -99.0).to_f32()
+                    } else if a == "--weight" {
+                        o.weight = parse_f64_or(v, -99.0).to_f32()
+                    } else if a == "--chest" {
+                        o.chest = parse_f64_or(v, -99.0).to_f32()
+                    } else if a == "--cell" {
+                        o.cell = parse_f64_or(v, -99.0).to_f32()
+                    } else if a == "--passes" {
+                        let p = parse_f64_or(v, -99.0)
+                        if p >= 0.0 && p <= 16.0 && p == std.f64.floor(p) {
+                            o.passes = p.to_u64()
+                        } else {
+                            o.passes = 99u64
+                        }
+                    }
+                }
+            } else if a == "-h" || a == "--help" {
+                o.help = true
+            } else {
+                o.error = "unknown option ${a}"
+            }
+        }
+    }
+    if o.error.len() == 0 && !o.help {
+        if !(o.breath >= 0.0 && o.breath <= 1.0) {
+            o.error = "--breath must be in 0..1"
+        } else if !(o.weight >= -0.5 && o.weight <= 0.5) {
+            o.error = "--weight must be in -0.5..0.5"
+        } else if !(o.chest >= 0.5 && o.chest <= 1.5) {
+            o.error = "--chest must be in 0.5..1.5"
+        } else if !(o.cell >= 0.01 && o.cell <= 0.12) {
+            o.error = "--cell must be in 0.01..0.12"
+        } else if o.passes > 16u64 {
+            o.error = "--passes must be an integer in 0..16"
+        } else if o.out_path.len() == 0 {
+            o.error = "--out must not be empty"
+        } else if o.has_inspired && (o.inspired_path.len() == 0 || o.inspired_path == o.out_path) {
+            o.error = "--inspired must be a distinct non-empty path"
+        } else if o.has_companion && o.companion_path.len() == 0 {
+            o.error = "--companion must not be empty"
+        } else if o.has_companion && o.source_path.len() == 0 {
+            o.error = "--source must not be empty"
+        } else if o.has_companion && (o.companion_path == o.out_path || o.companion_path == o.source_path
+            || (o.has_inspired && o.companion_path == o.inspired_path)) {
+            o.error = "--companion must be distinct from --out, --inspired and --source"
+        } else if o.has_guard && o.guard_dir.len() == 0 {
+            o.error = "--guard-dir must not be empty"
+        } else if o.has_guard && o.source_path.len() == 0 {
+            o.error = "--source must not be empty"
+        } else if o.has_guard && guard_conflicts(o) {
+            o.error = "--guard-dir outputs must be distinct from --out, --inspired, --companion and --source"
+        } else if o.family_dir.len() > 0 && (o.has_inspired || o.has_companion || o.has_guard) {
+            o.error = "--family-dir cannot be combined with --inspired, --companion or --guard-dir"
+        } else if o.family_dir.len() > 0 && o.family_dir == o.source_path {
+            o.error = "--family-dir must be distinct from --source"
+        }
+    }
+    o
+}
+
+priv fn guard_conflicts(o: Options) -> bool {
+    let names: [str; 5] = ["guard-left.obj", "guard-right.obj", "guard-left-parts.obj",
+        "guard-right-parts.obj", "guard-flick-parts.obj"]
+    for name in names {
+        let path = std.path.join(o.guard_dir, name)
+        if path == o.source_path || path == o.out_path {
+            return true
+        }
+        if o.has_inspired && path == o.inspired_path {
+            return true
+        }
+        if o.has_companion && path == o.companion_path {
+            return true
+        }
+    }
+    false
+}
+
+priv fn write_out(s: str) -> () needs { std.sys.Stdio } {
+    let ok: bool = try {
+        std.sys.Stdio.write_out(s)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    let _ = ok
+}
+
+priv fn write_err(s: str) -> () needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+priv fn ensure_parent_dir(path: str) -> bool needs { std.sys.Fs } {
+    let parent: str = std.path.parent(path) ?? ""
+    if parent.len() > 0 && parent != "." {
+        let made: bool = try {
+            std.sys.Fs.make_dir_all(parent)?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        if !made {
+            return false
+        }
+    }
+    true
+}
+
+/// Write one OBJ file, creating parent directories. Returns false on I/O error.
+priv fn write_mesh_file(path: str, mesh: emberclaw.Mesh) -> bool needs { std.sys.Fs } {
+    if !ensure_parent_dir(path) {
+        return false
+    }
+    try {
+        emberclaw.write_obj(path, mesh)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn print_mesh_line(tag: str, mesh: emberclaw.Mesh, cell: f32) needs { std.sys.Stdio } {
+    let closed = emberclaw.mesh_watertight(mesh)
+    let connected = emberclaw.mesh_connected(mesh)
+    let vol = emberclaw.mesh_signed_volume(mesh)
+    write_out("emberclaw ${tag}: ${mesh.positions.len()} vertices, ${mesh.indices.len() / 3u64} triangles, watertight=${closed}, connected=${connected}, volume=${vol} m3, cell=${cell}\n")
+}
+
+priv fn run_generate(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let cfg = emberclaw.GridConfig { cell: o.cell, smooth_passes: o.passes }
+    let is_rest = o.breath == 0.0 && o.weight == 0.0 && o.chest == 1.0
+    let pose = if is_rest {
+        emberclaw.rest_pose()
+    } else {
+        emberclaw.Pose { weight: o.weight, breath: o.breath, chest: o.chest }
+    }
+    let pair = try {
+        emberclaw.sample_pair(cfg, pose)?
+    } catch {
+        e => {
+            write_err("emberclaw: ${emberclaw.MeshError.message(e)}")
+            return 1u8
+        }
+    }
+    let lm = emberclaw.landmarks(pose)
+    write_out("landmarks: wrists (${lm.wrist_r.x}, ${lm.wrist_r.y}, ${lm.wrist_r.z}) / (${lm.wrist_l.x}, ${lm.wrist_l.y}, ${lm.wrist_l.z}) planted, head pivot (${lm.head_pivot_posed.x}, ${lm.head_pivot_posed.y}, ${lm.head_pivot_posed.z})\n")
+    let primary = if is_rest { emberclaw.Mesh.duplicate(pair.rest) } else { emberclaw.Mesh.duplicate(pair.inspired) }
+    print_mesh_line(if is_rest { "rest" } else { "posed" }, primary, o.cell)
+    if !write_mesh_file(o.out_path, primary) {
+        write_err("emberclaw: cannot write ${o.out_path}")
+        return 1u8
+    }
+    write_out("wrote ${o.out_path} (object body, Y up, +Z head)\n")
+    if o.has_inspired {
+        let inspired = if o.breath == 1.0 && o.chest == 1.0 {
+            emberclaw.Mesh.duplicate(pair.inspired)
+        } else {
+            emberclaw.apply_pose(pair.rest, emberclaw.inspired_pose(o.weight))
+        }
+        print_mesh_line("inspired", inspired, o.cell)
+        if !write_mesh_file(o.inspired_path, inspired) {
+            write_err("emberclaw: cannot write ${o.inspired_path}")
+            return 1u8
+        }
+        write_out("wrote ${o.inspired_path} (object body, Y up, +Z head)\n")
+    }
+    if o.has_companion {
+        let companion_pose = emberclaw.inspired_pose(o.weight)
+        let wrote: bool = if !ensure_parent_dir(o.companion_path) {
+            false
+        } else {
+            try {
+                emberclaw.write_companion(o.source_path, o.companion_path, companion_pose)?
+                true
+            } catch { std.sys.IoError { .. } => false }
+        }
+        if !wrote {
+            write_err("emberclaw: cannot write companion ${o.companion_path} from ${o.source_path}")
+            return 1u8
+        }
+        write_out("wrote ${o.companion_path} (from sculpted base ${o.source_path}; head rigid, plates posed, wing_* breath target applied, remaining groups fixed)\n")
+    }
+    if o.has_guard {
+        let left_path = std.path.join(o.guard_dir, "guard-left.obj")
+        let wrote: bool = if !ensure_parent_dir(left_path) {
+            false
+        } else {
+            try {
+                emberclaw.write_guard_family(pair.rest, o.source_path, o.guard_dir)?
+                true
+            } catch { std.sys.IoError { .. } => false }
+        }
+        if !wrote {
+            write_err("emberclaw: cannot write guard family into ${o.guard_dir} from ${o.source_path}")
+            return 1u8
+        }
+        write_out("wrote ${o.guard_dir}/guard-left.obj, guard-right.obj (bodies, rest respiratory, same topology/order as body.obj)\n")
+        write_out("wrote ${o.guard_dir}/guard-left-parts.obj, guard-right-parts.obj, guard-flick-parts.obj (32 groups from ${o.source_path})\n")
+    }
+    0u8
+}
+
+/// Run with already-collected arguments (without the program name).
+pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let o = parse_args(args)
+    if o.help {
+        write_out("${USAGE}\n")
+        return 0u8
+    }
+    if o.error.len() > 0 {
+        write_err("emberclaw: ${o.error}")
+        write_err("run `emberclaw --help` for usage")
+        return 2u8
+    }
+    if o.family_dir.len() > 0 {
+        o.out_path = std.path.join(o.family_dir, "body.obj")
+        o.inspired_path = std.path.join(o.family_dir, "inspired.obj")
+        o.has_inspired = true
+        o.companion_path = std.path.join(o.family_dir, "emberclaw-inspired.obj")
+        o.has_companion = true
+        o.guard_dir = o.family_dir.clone()
+        o.has_guard = true
+        let base_path = std.path.join(o.family_dir, "emberclaw.obj")
+        if base_path == o.source_path {
+            write_err("emberclaw: --source must be the original OBJ, not family output emberclaw.obj")
+            return 2u8
+        }
+        if !ensure_parent_dir(base_path) {
+            write_err("emberclaw: cannot create ${o.family_dir}")
+            return 1u8
+        }
+        let sculpted: bool = try {
+            emberclaw.write_sculpted_wings(o.source_path, base_path)?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        if !sculpted {
+            write_err("emberclaw: cannot sculpt wing_* objects from ${o.source_path}")
+            return 1u8
+        }
+        write_out("wrote ${base_path} (wing_* sculpted; source ${o.source_path} unchanged)\n")
+        o.source_path = base_path
+    }
+    run_generate(o)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args: Vec<str> = std.os.args()
+        run(args.view_of())
+    }
+}

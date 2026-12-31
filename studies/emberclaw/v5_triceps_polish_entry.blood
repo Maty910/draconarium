@@ -1,0 +1,52 @@
+/// Add proximal roots into the existing membrane objects of a compact V5 pair.
+/// The root strips keep the original object/group names for motion routing.
+namespace emberclaw.v5_triceps_polish_entry
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 3u64 {
+            std.sys.Stdio.eprintln("usage: blood run emberclaw.v5_triceps_polish_entry.main -- BODY.obj PARTS.obj OUT_DIR")
+            return 2u8
+        }
+        let body_path = args[0]
+        let parts_path = args[1]
+        let out_dir = args[2]
+        let body: Vec<u8> = try { std.sys.Fs.read(body_path)? } catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("triceps: cannot read compact body"); return 1u8 }
+        }
+        let parts: Vec<u8> = try { std.sys.Fs.read(parts_path)? } catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("triceps: cannot read compact parts"); return 1u8 }
+        }
+        if !emberclaw.v5_compact.valid_indices(body.view_of())
+            || !emberclaw.v5_compact.valid_indices(parts.view_of())
+            || emberclaw.v5_compact.visible_group_count(parts.view_of()) != 32u64
+            || emberclaw.v5_compact.visible_head_count(parts.view_of()) != 1u64 {
+            std.sys.Stdio.eprintln("triceps: expected valid compact body and 32-group parts with one head")
+            return 1u8
+        }
+        let extended = emberclaw.v5_triceps_polish.append(parts.view_of(), body.view_of())
+        let valid = emberclaw.v5_compact.valid_indices(extended.view_of())
+        let groups = emberclaw.v5_compact.visible_group_count(extended.view_of())
+        let heads = emberclaw.v5_compact.visible_head_count(extended.view_of())
+        if !valid || groups != 32u64 || heads != 1u64 {
+            std.sys.Stdio.eprintln("triceps: generated root strip failed validation (bytes=${extended.len()} indices=${valid} groups=${groups} heads=${heads})")
+            return 1u8
+        }
+        let made: bool = try { std.sys.Fs.make_dir_all(out_dir)?; true } catch { std.sys.IoError { .. } => false }
+        if !made {
+            std.sys.Stdio.eprintln("triceps: cannot create ${out_dir}")
+            return 1u8
+        }
+        let body_out = std.path.join(out_dir, "body.obj")
+        let parts_out = std.path.join(out_dir, "emberclaw.obj")
+        let body_ok: bool = try { std.sys.Fs.write_atomic(body_out, body.view_of())?; true } catch { std.sys.IoError { .. } => false }
+        let parts_ok: bool = try { std.sys.Fs.write_atomic(parts_out, extended.view_of())?; true } catch { std.sys.IoError { .. } => false }
+        if !body_ok || !parts_ok {
+            std.sys.Stdio.eprintln("triceps polish: failed write (body=${body_ok} parts=${parts_ok} bytes=${extended.len()})")
+            return 1u8
+        }
+        std.sys.Stdio.write_out("wrote isolated J polish pair to ${out_dir}; original J entry was not changed\n") catch { e => { let _ = e } }
+        0u8
+    }
+}
