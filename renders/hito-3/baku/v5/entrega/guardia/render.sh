@@ -2,9 +2,11 @@
 # Render reanudable de la guardia V5 con look pro. Uso: render.sh [START END] (def. 1 360). Relanzar = reanudar.
 # Variables: FAMILY_DIR CHANNELS_DIR (def. emberclaw-v5-pro), W H SPP, LIGHTS=lamps|studio (def. lamps), CHUNK. Usar un frames/png nuevo o vacío: se reutilizan PNG válidos.
 # CHUNK=360 (def.) tamaño de tramo; FAMILY_DIR / CHANNELS_DIR eligen la familia OBJ.
+# BAKU_ROOT (def. ~/.local/share/draconarium/baku-dev-next, Baku dev-151; ver studies/baku/RESTORE.md) y BLOOD_DIR (def. ~/.blood/toolchains/v0.0.28) eligen ba y Blood 0.0.28.
 set -u
 REPO=/home/ma7ito/dev/blood-projects/draconarium
-ROOT=/home/ma7ito/.local/share/draconarium/baku-dev-145
+ROOT=${BAKU_ROOT:-/home/ma7ito/.local/share/draconarium/baku-dev-next}
+BLOOD_DIR=${BLOOD_DIR:-/home/ma7ito/.blood/toolchains/v0.0.28}
 ASSETS=${ASSETS:-/home/ma7ito/.local/share/draconarium/emberclaw-v5-pro}
 FAMILY_DIR=${FAMILY_DIR:-$ASSETS/family}
 CHANNELS_DIR=${CHANNELS_DIR:-$ASSETS/channels}
@@ -33,8 +35,8 @@ export BAKU_RUNTIME_DIR="$PRIV/rt"
 export BAKU_CACHE_DIR="$PRIV/cache"
 export TMPDIR="$PRIV/tmp"
 export BLOOD_DB="$PRIV/blood-db"
-export BLOOD="$ROOT/blood/toolchains/v0.0.26/blood"
-export PATH="$ROOT/bin-dev:$ROOT/blood/toolchains/v0.0.26:$PATH"
+export BLOOD="$BLOOD_DIR/blood"
+export PATH="$ROOT/bin:$BLOOD_DIR:$PATH"
 export LD_LIBRARY_PATH="$BAKU_PREFIX/current/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 mkdir -p "$HOME" "$BAKU_RUNTIME_DIR" "$BAKU_CACHE_DIR" "$TMPDIR" "$BLOOD_DB"
 chmod 700 "$PRIV" "$HOME" "$BAKU_RUNTIME_DIR" "$BAKU_CACHE_DIR" "$TMPDIR" "$BLOOD_DB"
@@ -64,7 +66,7 @@ while [ $f -le $LAST ]; do
   log "TRAMO $f-$e: arrancando (setup de escena + render)"
   S=$(date +%s); LOGF="$LOGS/tramo-$f-$e.log"
   poll $f $e $S & PP=$!
-  "$ROOT/bin-dev/ba" run $SCENE --root . \
+  "$ROOT/bin/ba" run $SCENE --root . \
     --arg mode=render --arg dry=false --arg skip_verify=true \
     --arg body="$FAMILY_DIR/body.obj" --arg parts="$FAMILY_DIR/emberclaw.obj" \
     --arg channels_dir="$CHANNELS_DIR" --arg blink_half="$FAMILY_DIR/emberclaw-half.obj" \
@@ -87,7 +89,7 @@ ffmpeg -hide_banner -loglevel error -y -framerate 30 -i "$PNG/frame-%04d.png" -m
 cp "$PNG/frame-0145.png" "$OUT/poster.png"
 im=""; for fr in 1 19 22 49 145 180 289 360; do p=$(printf '%s/frame-%04d.png' "$PNG" $fr); im="$im\"$p\","; done; im=${im%,}
 log "ENSAMBLE: lámina"
-"$ROOT/bin-dev/ba" render.contact_sheet --json \
+"$ROOT/bin/ba" render.contact_sheet --json \
   "{\"images\":[$im],\"path\":\"$OUT/lamina.png\",\"cols\":4,\"tile_width\":480,\"tile_height\":270,\"labels\":[\"Inicio f1\",\"Parpadeo f19\",\"Cerrado f22\",\"Giro f49\",\"Carga f145\",\"Medio f180\",\"Retorno f289\",\"Final f360\"],\"label_position\":\"above\",\"title\":\"Guard V5 pro · 360 / 30 fps\"}" >>"$LOGS/lamina.log" 2>&1 || { log "ERROR lámina"; exit 1; }
 ( cd "$OUT" && sha256sum guardia-v5-pro.mp4 poster.png lamina.png > SHA256SUMS )
 log "FIN: $OUT/guardia-v5-pro.mp4"
