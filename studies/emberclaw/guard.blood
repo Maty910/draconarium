@@ -1,0 +1,371 @@
+/// Two acting guard morphs for Baku, layered on the approved Emberclaw body
+/// and its 32 fixed-part groups, at respiratory rest (`breath = 0`, `chest = 1`):
+///
+///   - `GuardSide.Left`  (guard-left):  weight shift toward -X (the `wing_l` side),
+///     tail compensates toward +X, slight settle of the left wing (`wing_l_*`
+///     rotated rigidly by -0.012 rad about X through WRIST_L).
+///   - `GuardSide.Right` (guard-right): weight shift toward +X (the `wing_r` side),
+///     tail compensates toward -X, wings untouched.
+///
+/// Shared acting fields:
+///   - Torso/neck/shoulders drop 12 mm and shift 45 mm laterally; the shift is
+///     skinned with `torso_weight` so wrists and hands stay exactly planted, and
+///     faded to zero around HEAD_PIVOT (smoothstep radius 0.24..0.46 m, entirely
+///     zero over the neck cap under the skull) so the upper neck joins the
+///     untouched head without any displacement there.
+///   - Smooth elbow flexion: a C1 bump centred on the elbow, zero at shoulder and
+///     wrist, moves the loaded arm's elbow 18 mm (unloaded 7 mm) outward/up/back.
+///   - Hind legs and `thigh_scutes` lean with the weight shift/drop; a vertical
+///     smoothstep (0.08..0.62 m) keeps feet and leg claws exactly planted (0).
+///   - Plates (`torso_plates`, `neck_plates`) follow the same torso field (with
+///     the HEAD_PIVOT fade); `thigh_scutes` follow the leg field.
+///   - Tail bends laterally with a smoothstep from the root (z <= -0.58) with
+///     amplitude 160 mm toward the side opposite the weight shift; Y and Z are
+///     untouched, so floor contact is preserved exactly and the whole tail stays
+///     intact (no clipping/cutoffs).
+///   - Head, face, eyes, pupils, jaw, teeth, horns and eyelids stay byte-identical.
+///   - Wing finger bones, fan membranes, leading webs and claws of a settled wing
+///     share one rigid rotation about its wrist, so membranes and claws stay aligned.
+///
+/// `flick_companion_bytes` is the extra delayed target: only tail_5 and tail_6
+/// (tail tip) receive a smooth upward/lateral flick; everything else is verbatim.
+namespace emberclaw
+
+@derive(Copy, Eq, Show)
+pub enum GuardSide {
+    Left,
+    Right,
+}
+
+@derive(Copy, Eq, Show)
+pub enum GuardGroup {
+    /// Head family: head, jaw, teeth, eyes, pupils, horns, eyelids, head web.
+    HeadFixed,
+    /// torso_plates, neck_plates.
+    Torso,
+    /// leg_r/l, leg_claws_r/l, thigh_scutes.
+    Legs,
+    /// wing_l_bones, wing_l_membrane, wing_leading_web_l, wing_l_claws.
+    WingLeft,
+    /// wing_r_bones, wing_r_membrane, wing_leading_web_r, wing_r_claws.
+    WingRight,
+    /// tail_0 .. tail_6.
+    Tail,
+    /// Tail tip only (tail_5, tail_6) for the flick target.
+    TailFlick,
+    /// Anything unknown: untouched.
+    Fixed,
+}
+
+// Acting dimensions (metres / radians).
+pub const GUARD_SHIFT: f32 = 0.045
+pub const GUARD_DROP: f32 = 0.012
+pub const GUARD_ELBOW_LOADED: f32 = 0.018
+pub const GUARD_ELBOW_UNLOADED: f32 = 0.007
+pub const GUARD_TAIL_AMP: f32 = 0.160
+/// Magnitude of the rigid wing_l settle rotation in guard-left (radians).
+pub const GUARD_WING_SETTLE: f32 = 0.012
+pub const GUARD_NECK_FADE_LO: f32 = 0.24
+pub const GUARD_NECK_FADE_HI: f32 = 0.46
+pub const GUARD_LEG_FADE_LO: f32 = 0.08
+pub const GUARD_LEG_FADE_HI: f32 = 0.62
+pub const GUARD_TAIL_ROOT_Z: f32 = -0.58
+pub const GUARD_TAIL_SPAN: f32 = 1.12
+pub const FLICK_UP: f32 = 0.075
+pub const FLICK_SIDE: f32 = 0.040
+pub const FLICK_X_START: f32 = 0.46
+pub const FLICK_X_SPAN: f32 = 0.48
+
+/// Weight-shift direction: guard-left -> -X (`wing_l` side), guard-right -> +X.
+pub fn guard_dir(side: GuardSide) -> f32 {
+    match side {
+        .Left => -1.0,
+        .Right => 1.0,
+    }
+}
+
+/// 0 at HEAD_PIVOT (and over the neck cap below 0.24 m), C1 smoothstep to 1 by
+/// 0.46 m away: keeps upper neck, plates and jaw/head contact stationary at
+/// the skull pivot.
+pub fn guard_envelope(p: V3) -> f32 {
+    smoothstep(GUARD_NECK_FADE_LO, GUARD_NECK_FADE_HI, p.sub(HEAD_PIVOT).length())
+}
+
+/// Torso/neck/plate displacement field: lateral shift + vertical settle,
+/// faded to zero approaching HEAD_PIVOT.
+pub fn guard_torso_point(p: V3, side: GuardSide) -> V3 {
+    let env = guard_envelope(p)
+    p.add(v3(guard_dir(side) * GUARD_SHIFT, -GUARD_DROP, 0.0).mul(env))
+}
+
+/// Body skin field (torso + neck + shoulders + arms). Hands/wrists are planted
+/// by `torso_weight`; elbows receive a smooth C1 flexion bump.
+pub fn guard_body_point(p: V3, side: GuardSide) -> V3 {
+    let env = guard_envelope(p)
+    let dir = guard_dir(side)
+    let w = torso_weight(p) * env
+    let delta = v3(dir * GUARD_SHIFT, -GUARD_DROP, 0.0).mul(w)
+    let q = p.add(delta)
+    let arms: [f32; 2] = [1.0, -1.0]
+    let out = q
+    for arm_side in arms {
+        let sd = arm_param_dist(p, arm_side)
+        let s = sd.0
+        let bump = smoothstep(0.12, 0.30, s) * (1.0 - smoothstep(0.55, 0.82, s))
+        if bump > 0.0 {
+            let aw = arm_weight(p, arm_side)
+            if aw > 0.0 {
+                let loaded = (dir > 0.0 && arm_side > 0.0) || (dir < 0.0 && arm_side < 0.0)
+                let mag = if loaded { GUARD_ELBOW_LOADED } else { GUARD_ELBOW_UNLOADED }
+                let evec = v3(0.33 * arm_side, 0.48, -0.81).unit().mul(mag * bump * aw * env)
+                out = out.add(evec)
+            }
+        }
+    }
+    out
+}
+
+/// Hind-leg / thigh-scute field: same lateral shift and drop as the torso,
+/// faded with height so soles and claws below y = 0.08 stay exactly planted.
+pub fn guard_leg_point(p: V3, side: GuardSide) -> V3 {
+    let fade = smoothstep(GUARD_LEG_FADE_LO, GUARD_LEG_FADE_HI, p.y)
+    p.add(v3(guard_dir(side) * GUARD_SHIFT, -GUARD_DROP, 0.0).mul(fade))
+}
+
+/// Tail field: smooth lateral bend from the root toward the side opposite the
+/// weight shift. Y and Z are unchanged (exact floor contact, no cutoffs).
+pub fn guard_tail_point(p: V3, side: GuardSide) -> V3 {
+    let t = clampf((GUARD_TAIL_ROOT_Z - p.z) / GUARD_TAIL_SPAN, 0.0, 1.0)
+    let w = t * t * (3.0 - 2.0 * t)
+    p.add(v3(-guard_dir(side) * GUARD_TAIL_AMP * w, 0.0, 0.0))
+}
+
+/// Rigid settle of the left wing in guard-left: rotation about X through
+/// WRIST_L by -GUARD_WING_SETTLE rad (tips fold back/down by < 2.5 cm).
+/// No-op for wing_r and for guard-right.
+pub fn guard_wing_point(p: V3, side: GuardSide, wing_side: f32) -> V3 {
+    if side == .Left && wing_side < 0.0 {
+        let rel = p.sub(WRIST_L)
+        let a = -GUARD_WING_SETTLE
+        let c = std.f32.cos(a)
+        let s = std.f32.sin(a)
+        return v3(WRIST_L.x + rel.x, WRIST_L.y + rel.y * c - rel.z * s,
+                  WRIST_L.z + rel.y * s + rel.z * c)
+    }
+    p
+}
+
+pub fn guard_wing_normal(n: V3, side: GuardSide, wing_side: f32) -> V3 {
+    if side == .Left && wing_side < 0.0 {
+        let a = -GUARD_WING_SETTLE
+        let c = std.f32.cos(a)
+        let s = std.f32.sin(a)
+        return v3(n.x, n.y * c - n.z * s, n.y * s + n.z * c).unit()
+    }
+    n
+}
+
+/// Tail-tip flick: only tail_5/tail_6, anchored smoothstep in +X from 0.46,
+/// lifting and flicking outward: tip moves +40 mm X and +75 mm Y.
+pub fn tail_flick_point(p: V3) -> V3 {
+    let t = clampf((p.x - FLICK_X_START) / FLICK_X_SPAN, 0.0, 1.0)
+    let w = t * t * (3.0 - 2.0 * t)
+    p.add(v3(FLICK_SIDE * w, FLICK_UP * w, 0.0))
+}
+
+/// Group policy for the guard companion (32-object fixed-parts OBJ).
+pub fn guard_group_kind(name: str) -> GuardGroup {
+    if name == "torso_plates" || name == "neck_plates" {
+        .Torso
+    } else if name == "thigh_scutes" || name == "leg_r" || name == "leg_l"
+        || name == "leg_claws_r" || name == "leg_claws_l" {
+        .Legs
+    } else if name == "wing_l_bones" || name == "wing_l_membrane"
+        || name == "wing_leading_web_l" || name == "wing_l_claws" {
+        .WingLeft
+    } else if name == "wing_r_bones" || name == "wing_r_membrane"
+        || name == "wing_leading_web_r" || name == "wing_r_claws" {
+        .WingRight
+    } else if name.starts_with("tail_") {
+        .Tail
+    } else if companion_kind(name) == .HeadRigid {
+        .HeadFixed
+    } else {
+        .Fixed
+    }
+}
+
+pub fn guard_group_point(p: V3, kind: GuardGroup, side: GuardSide) -> V3 {
+    match kind {
+        .HeadFixed | .WingRight | .Fixed => p,
+        .Torso => guard_torso_point(p, side),
+        .Legs => guard_leg_point(p, side),
+        .WingLeft => guard_wing_point(p, side, -1.0),
+        .Tail => guard_tail_point(p, side),
+        .TailFlick => tail_flick_point(p),
+    }
+}
+
+priv fn guard_identity_kind(kind: GuardGroup, side: GuardSide) -> bool {
+    match kind {
+        .Fixed | .HeadFixed | .WingRight => true,
+        .WingLeft => side == .Right,
+        _ => false,
+    }
+}
+
+/// First-order normal transform of a point warp: J t1 x J t2, where t1,t2
+/// span the rest tangent plane; oriented to agree with the original normal.
+pub fn guard_group_normal(n: V3, p_rest: V3, kind: GuardGroup, side: GuardSide) -> V3 {
+    match kind {
+        .HeadFixed | .WingRight | .Fixed | .Torso | .Legs | .Tail | .TailFlick => {
+            if kind == .HeadFixed || kind == .WingRight || kind == .Fixed {
+                return n
+            }
+            let nn = n.unit()
+            let axis = if std.f32.abs(nn.x) < 0.9 { v3(1.0, 0.0, 0.0) } else { v3(0.0, 1.0, 0.0) }
+            let t1 = nn.cross(axis).unit()
+            let t2 = nn.cross(t1).unit()
+            let eps = 5.0e-4f32
+            let inv = 0.5 / eps
+            let p0 = guard_group_point(p_rest.add(t1.mul(eps)), kind, side)
+            let p1 = guard_group_point(p_rest.sub(t1.mul(eps)), kind, side)
+            let p2 = guard_group_point(p_rest.add(t2.mul(eps)), kind, side)
+            let p3 = guard_group_point(p_rest.sub(t2.mul(eps)), kind, side)
+            let j1 = p0.sub(p1).mul(inv)
+            let j2 = p2.sub(p3).mul(inv)
+            let nt = j1.cross(j2)
+            let l = nt.length()
+            if std.f32.is_finite(l) && l > 1.0e-12 {
+                let out = nt.mul(1.0 / l)
+                if out.dot(nn) < 0.0 { out.mul(-1.0) } else { out }
+            } else {
+                nn
+            }
+        }
+        .WingLeft => guard_wing_normal(n, side, -1.0),
+    }
+}
+
+/// Transform the resting continuous body mesh into a guard pose. Vertex count,
+/// vertex order and index list are preserved (same topology as body.obj).
+pub fn apply_guard(rest: Mesh, side: GuardSide) -> Mesh {
+    let out = Mesh.duplicate(rest)
+    for i in 0..out.positions.len() {
+        out.positions[i] = guard_body_point(rest.positions[i], side)
+    }
+    recompute_normals(mut out)
+    out
+}
+
+pub fn build_guard_body(config: GridConfig, side: GuardSide) -> Mesh fails { MeshError } {
+    let rest = build_rest(config)?
+    apply_guard(rest, side)
+}
+
+priv fn guard_push_vec(mut out: std.bytes.Bytes, prefix: str, q: V3) {
+    out.push_str("${prefix} ${q.x} ${q.y} ${q.z}\n")
+}
+
+/// Core fixed-parts OBJ transformer shared by guard and flick companions.
+/// `flick` selects the tail-tip-only policy; otherwise the guard policy is used.
+priv fn transform_parts_obj(source: [u8], side: GuardSide, flick: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(source.len() + 256u64)
+    let n = source.len()
+    let kind = GuardGroup.Fixed
+    let current_v: Vec<V3> = Vec.new<V3>()
+    let vn_idx = 0u64
+    let i = 0u64
+    while i < n {
+        let start = i
+        while i < n && source[i] != 10u8 {
+            i += 1
+        }
+        let content_end = i
+        if i < n {
+            i += 1
+        }
+        let raw_end = i
+        let cend = if content_end > start && source[content_end - 1u64] == 13u8 {
+            content_end - 1u64
+        } else {
+            content_end
+        }
+        let len = cend - start
+        if len >= 2u64 && source[start] == 111u8 && source[start + 1u64] == 32u8 {
+            let a = skip_ws_bytes(source, start + 2u64, cend)
+            let b = cend
+            while b > a && (source[b - 1u64] == 32u8 || source[b - 1u64] == 9u8) {
+                b -= 1u64
+            }
+            let name = std.text.from_utf8_slice(source[a..b]) ?? ""
+            kind = if flick {
+                if name == "tail_5" || name == "tail_6" { .TailFlick } else { .Fixed }
+            } else {
+                guard_group_kind(name)
+            }
+            current_v.clear()
+            vn_idx = 0u64
+            out.push_bytes(source[start..raw_end])
+        } else if len >= 2u64 && source[start] == 118u8 && source[start + 1u64] == 32u8 {
+            if guard_identity_kind(kind, side) {
+                out.push_bytes(source[start..raw_end])
+            } else {
+                let (x, y, z) = parse_triple(source, start + 2u64, cend)
+                let p = v3(x, y, z)
+                let spatial = kind == .Torso || kind == .Legs || kind == .Tail || kind == .TailFlick
+                if spatial {
+                    current_v.push(p)
+                }
+                let q = guard_group_point(p, kind, side)
+                guard_push_vec(mut out, "v", q)
+            }
+        } else if len >= 3u64 && source[start] == 118u8 && source[start + 1u64] == 110u8
+            && source[start + 2u64] == 32u8 {
+            if guard_identity_kind(kind, side) {
+                out.push_bytes(source[start..raw_end])
+            } else {
+                let (x, y, z) = parse_triple(source, start + 3u64, cend)
+                let nrm = v3(x, y, z)
+                let p_rest = if vn_idx < current_v.len() { current_v[vn_idx] } else { v3(0.0, 0.0, 0.0) }
+                let q = guard_group_normal(nrm, p_rest, kind, side)
+                guard_push_vec(mut out, "vn", q)
+                vn_idx += 1u64
+            }
+        } else {
+            out.push_bytes(source[start..raw_end])
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Guard companion for the 32 fixed-part groups of `emberclaw.obj`.
+pub fn guard_companion_bytes(source: [u8], side: GuardSide) -> Vec<u8> {
+    transform_parts_obj(source, side, false)
+}
+
+/// Delayed tail-tip-only target: only tail_5 and tail_6 receive the flick;
+/// every other group and line is copied verbatim.
+pub fn flick_companion_bytes(source: [u8]) -> Vec<u8> {
+    transform_parts_obj(source, .Left, true)
+}
+
+/// Write the complete guard family into `out_dir`:
+/// guard-left.obj, guard-right.obj, guard-left-parts.obj, guard-right-parts.obj
+/// and guard-flick-parts.obj. Reuses the already-built rest mesh for both bodies.
+pub fn write_guard_family(rest: Mesh, source_path: str, out_dir: str) -> () needs { std.sys.Fs }
+    fails { std.sys.IoError } {
+    let source = std.sys.Fs.read(source_path)?
+    let left = apply_guard(rest, .Left)
+    let right = apply_guard(rest, .Right)
+    // Every file is swapped atomically (sibling temp + rename): no partial OBJ
+    // is ever visible to Baku, and all bodies share the same rest topology.
+    write_obj(std.path.join(out_dir, "guard-left.obj"), left)?
+    write_obj(std.path.join(out_dir, "guard-right.obj"), right)?
+    let left_parts = guard_companion_bytes(source.view_of(), .Left)
+    std.sys.Fs.write_atomic(std.path.join(out_dir, "guard-left-parts.obj"), left_parts.view_of())?
+    let right_parts = guard_companion_bytes(source.view_of(), .Right)
+    std.sys.Fs.write_atomic(std.path.join(out_dir, "guard-right-parts.obj"), right_parts.view_of())?
+    let flick = flick_companion_bytes(source.view_of())
+    std.sys.Fs.write_atomic(std.path.join(out_dir, "guard-flick-parts.obj"), flick.view_of())?
+}
