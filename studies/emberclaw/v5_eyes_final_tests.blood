@@ -1,0 +1,104 @@
+namespace emberclaw.v5_eyes_final_tests
+
+test "shared skull frame is orthonormal and gaze-independent" {
+    let frame = emberclaw.v5_eyes_final.common_frame()
+    assert (frame.1.length() - 1.0).abs() < 1.0e-5
+    assert (frame.2.length() - 1.0).abs() < 1.0e-5
+    assert (frame.3.length() - 1.0).abs() < 1.0e-5
+    assert frame.1.dot(frame.2).abs() < 1.0e-5
+    assert frame.1.dot(frame.3).abs() < 1.0e-5
+    assert frame.2.dot(frame.3).abs() < 1.0e-5
+    assert frame.1.cross(frame.2).sub(frame.3).length() < 1.0e-5
+}
+
+test "bilateral spherical cap clears the measured globe and matches aperture" {
+    for x in [-0.10f32, -0.05, 0.0, 0.05, 0.10] {
+        let open_r = emberclaw.v5_eyes_final.open_lower_edge(x, 1.0)
+        let open_l = emberclaw.v5_eyes_final.open_lower_edge(x, -1.0)
+        let close_r = emberclaw.v5_eyes_final.closed_lower_edge(x, 1.0)
+        let close_l = emberclaw.v5_eyes_final.closed_lower_edge(x, -1.0)
+        assert (open_r - open_l).abs() < 1.0e-7
+        assert (close_r - close_l).abs() < 1.0e-7
+        assert close_r < -0.09 && open_r > 0.03
+        for side in [1.0f32, -1.0] {
+            let c = emberclaw.v5_eyes_final.eye_center(side)
+            for y in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+                for closed in [false, true] {
+                    let p = emberclaw.v5_eyes_final.lid_point(side, x, y, closed)
+                    let radial = p.sub(c).length()
+                    assert radial >= 0.1349 && radial <= 0.1351
+                    assert radial >= 0.132 + 0.003 - 1.0e-5
+                }
+            }
+        }
+    }
+}
+
+test "open and closed casquettes use the same bilateral topology" {
+    assert emberclaw.v5_eyes_final.lid_vertex_count() == 1058u64
+    assert emberclaw.v5_eyes_final.lid_face_count() == 1936u64
+    for side in [1.0f32, -1.0] {
+        let open_n = emberclaw.v5_eyes_final.lid_normal(side, 0.0, 0.5, false)
+        let close_n = emberclaw.v5_eyes_final.lid_normal(side, 0.0, 0.5, true)
+        assert open_n.length() > 0.999
+        assert close_n.length() > 0.999
+        assert emberclaw.v5_eyes_final.lid_point(side, 0.0, 0.5, false)
+            .sub(emberclaw.v5_eyes_final.lid_point(side, 0.0, 0.5, true)).length() > 0.06
+    }
+}
+
+test "half blink is projected onto the same real-radius spherical shell" {
+    for side in [1.0f32, -1.0] {
+        for x in [-0.10f32, -0.05, 0.0, 0.05, 0.10] {
+            for y in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+                let p = emberclaw.v5_eyes_final.blink_lid_point(side, x, y, 0.5)
+                let radial = p.sub(emberclaw.v5_eyes_final.eye_center(side)).length()
+                assert radial >= 0.1349 && radial <= 0.1351
+            }
+        }
+    }
+}
+
+test "both lateral ends continue behind the spherical orbit" {
+    for side in [1.0f32, -1.0] {
+        for x in [-0.108f32, 0.108] {
+            let p = emberclaw.v5_eyes_final.lid_point(side, x, 0.5, true)
+            let depth = p.sub(emberclaw.v5_eyes_final.eye_center(side))
+                .dot(emberclaw.v5_eyes_final.common_frame().2)
+            assert depth < 0.0
+        }
+    }
+}
+
+test "complete blink target preserves all non-lid groups and face indices" {
+    let source = std.bytes.Bytes.new()
+    source.push_str("o body\ng body\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\no eye_iris_r\ng eye_iris_r\nv 0.2 0.2 0.3\nvn 0 0 1\nf 1 2 4\no eyelids\ng eyelids\n")
+    for _ in 0..1058u64 { source.push_str("v 0 0.2 0.4\n") }
+    for _ in 0..1058u64 { source.push_str("vn 0 0 1\n") }
+    source.push_str("f 5//2 6//3 7//4\n")
+    let bytes = std.bytes.Bytes.into_vec(move source)
+    let open = emberclaw.v5_eyes_final.open_obj(bytes.view_of())
+    let closed = emberclaw.v5_eyes_final.close_obj(bytes.view_of())
+    assert emberclaw.v5_eyes_final.same_non_lid_payload(open.0.view_of(), closed.0.view_of())
+    let open_sig = emberclaw.v5_eyes_final.topology_signature(open.0.view_of())
+    let close_sig = emberclaw.v5_eyes_final.topology_signature(closed.0.view_of())
+    assert open_sig.0 == close_sig.0 && open_sig.1 == close_sig.1
+    assert open_sig.2 == close_sig.2 && open_sig.3 == close_sig.3
+    assert open_sig.3 == 1u64 && open_sig.4 == 3u64
+}
+
+test "I eye center is preserved while both corneas aim to a single distant focus" {
+    let focus = emberclaw.v5_eyes_final.curious_focus()
+    for side in [1.0f32, -1.0] {
+        let old_center = if side > 0.0 {
+            emberclaw.v3(0.28509003, 1.13106496, 0.85168773)
+        } else {
+            emberclaw.v3(0.03347230, 1.18595609, 1.12865476)
+        }
+        let new_center = emberclaw.v5_eyes_final.eye_center(side)
+        let expected = old_center.add(emberclaw.v3(0.713983, -0.170518, 0.679082).unit().mul(0.065))
+        assert new_center.sub(expected).length() < 1.0e-5
+        let aim = focus.sub(new_center).unit()
+        assert emberclaw.v5_eyes_final.gaze_direction(side).sub(aim).length() < 1.0e-5
+    }
+}
