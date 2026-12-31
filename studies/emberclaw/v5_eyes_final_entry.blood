@@ -1,0 +1,72 @@
+/// Usage:
+/// blood run emberclaw.v5_eyes_final_entry.main -- I/emberclaw.obj OUTPUT_DIR
+/// Writes open, 50%-blink, and full-blink OBJ variants.
+namespace emberclaw.v5_eyes_final_entry
+
+pub fn run(input: str, output_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let source: Vec<u8> = try { std.sys.Fs.read(input)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("v5 eyes final: cannot read ${input}")
+            return 1u8
+        }
+    }
+    if source.is_empty() {
+        std.sys.Stdio.eprintln("v5 eyes final: input is empty")
+        return 1u8
+    }
+    let open = emberclaw.v5_eyes_final.open_obj(source.view_of())
+    let half = emberclaw.v5_eyes_final.half_obj(source.view_of())
+    let closed = emberclaw.v5_eyes_final.close_obj(source.view_of())
+    let open_sig = emberclaw.v5_eyes_final.topology_signature(open.0.view_of())
+    let closed_sig = emberclaw.v5_eyes_final.topology_signature(closed.0.view_of())
+    if open.1 < 1000u64 || open.2 == 0u64 || open.3 != emberclaw.v5_eyes_final.lid_vertex_count()
+        || open_sig.0 != closed_sig.0
+        || open_sig.1 != closed_sig.1 || open_sig.2 != closed_sig.2
+        || open_sig.3 != 1u64 || closed_sig.3 != 1u64
+        || open_sig.4 != 32u64 || closed_sig.4 != 32u64
+        || emberclaw.v5_eyes_final.visible_group_count(open.0.view_of()) != 32u64
+        || emberclaw.v5_eyes_final.visible_group_count(closed.0.view_of()) != 32u64
+        || !emberclaw.v5_eyes_final.same_non_lid_payload(open.0.view_of(), closed.0.view_of()) {
+        std.sys.Stdio.eprintln("v5 eyes final: geometry/topology validation failed; gaze_vertices=${open.1} removed_old_faces=${open.2} topology=${open_sig.0}/${open_sig.1}/${closed_sig.0}/${closed_sig.1}")
+        return 1u8
+    }
+    let made: bool = try { std.sys.Fs.make_dir_all(output_dir)?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !made {
+        std.sys.Stdio.eprintln("v5 eyes final: cannot create ${output_dir}")
+        return 1u8
+    }
+    let open_path = std.path.join(output_dir, "emberclaw.obj")
+    let close_path = std.path.join(output_dir, "emberclaw-close.obj")
+    let half_path = std.path.join(output_dir, "emberclaw-half.obj")
+    let open_ok: bool = try { std.sys.Fs.write_atomic(open_path, open.0.view_of())?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+    let close_ok: bool = try { std.sys.Fs.write_atomic(close_path, closed.0.view_of())?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+    let half_ok: bool = try { std.sys.Fs.write_atomic(half_path, half.0.view_of())?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !open_ok || !half_ok || !close_ok {
+        std.sys.Stdio.eprintln("v5 eyes final: failed to write output pair")
+        return 1u8
+    }
+    let visible_groups = emberclaw.v5_eyes_final.visible_group_count(open.0.view_of())
+    std.sys.Stdio.write_out(
+        "v5 eyes final: wrote ${open_path}, ${half_path}, and ${close_path}; visible_groups=${visible_groups}; gaze_vertices=${open.1}; replaced_faces=${open.2}; topology=${open_sig.0} vertices/${open_sig.1} faces; bilateral cap=${emberclaw.v5_eyes_final.lid_vertex_count()} vertices/${emberclaw.v5_eyes_final.lid_face_count()} faces\n"
+    ) catch { e => { let _ = e } }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 2u64 {
+            std.sys.Stdio.eprintln("usage: blood run emberclaw.v5_eyes_final_entry.main -- I/emberclaw.obj OUTPUT_DIR")
+            return 2u8
+        }
+        run(args[0].clone(), args[1].clone())
+    }
+}
