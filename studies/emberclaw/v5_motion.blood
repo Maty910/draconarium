@@ -76,10 +76,24 @@ pub fn head_delta(c: Controls) -> emberclaw.V3 {
     emberclaw.v3(0.022 * clamp(c.neck, -1.0, 1.0), 0.004 * clamp(c.neck, -1.0, 1.0), 0.0)
 }
 
+/// Fan flex: the whole distal fan (bones, membrane, claws) rotates rigidly about the planted
+/// carpus around the X axis, so the fingers open (+) / close (-) a few degrees and the membrane
+/// follows as one piece. `load` 1.0 = 3.4 deg, `breath` 1.0 = 1.1 deg; the weight fades to exactly
+/// zero inside 1.0 m of the carpus (arm, elbow, root membrane) and is full from 1.6 m.
+pub fn fan_flex_delta(p: emberclaw.V3, side: f32, c: Controls) -> emberclaw.V3 {
+    let wrist = emberclaw.v5_wing_pts(side).wrist
+    let d = p.sub(wrist)
+    let w = smooth(1.0, 1.6, std.f32.sqrt(d.y * d.y + d.z * d.z))
+    let theta = (0.06 * clamp(c.load, -1.0, 1.0) + 0.02 * clamp(c.breath, -1.0, 1.0)) * w
+    let s = std.f32.sin(theta)
+    let k = std.f32.cos(theta)
+    emberclaw.v3(0.0, d.y * k - d.z * s - d.y, d.z * k + d.y * s - d.z)
+}
+
 pub fn wing_delta(p: emberclaw.V3, side: f32, c: Controls) -> emberclaw.V3 {
     let envelope = arm_envelope(p, side)
     let shared_load = arm_load_delta(p, 1.0, c).add(arm_load_delta(p, -1.0, c))
-    breath_delta(p, c).mul(envelope).add(shared_load)
+    breath_delta(p, c).mul(envelope).add(shared_load).add(fan_flex_delta(p, side, c))
 }
 
 priv fn skip_ws(data: [u8], i_in: u64, end: u64) -> u64 {
