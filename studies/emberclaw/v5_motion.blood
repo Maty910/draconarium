@@ -1,0 +1,218 @@
+/// Parametric, index-preserving motion targets for the compact V5 OBJ family.
+/// Coordinates are metres, +Y up, +Z toward the head.
+namespace emberclaw.v5_motion
+
+@derive(Copy)
+pub struct Controls {
+    pub breath: f32
+    pub neck: f32
+    pub load: f32
+    pub settle: f32
+    pub tail: f32
+}
+
+priv fn clamp(x: f32, lo: f32, hi: f32) -> f32 {
+    std.num.clamp<f32>(x, lo, hi)
+}
+
+priv fn smooth(a: f32, b: f32, x: f32) -> f32 {
+    let t = clamp((x - a) / (b - a), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+priv fn weight(p: emberclaw.V3, center: emberclaw.V3, radius: f32) -> f32 {
+    1.0 - smooth(radius * 0.45, radius, p.sub(center).length())
+}
+
+priv fn breath_delta(p: emberclaw.V3, c: Controls) -> emberclaw.V3 {
+    let ribs = weight(p, emberclaw.v3(0.0, 0.70, 0.12), 0.48)
+    let shoulder = weight(p, emberclaw.v3(0.0, 0.735, 0.31), 0.30)
+    let breath = clamp(c.breath, -1.0, 1.0)
+    let angle = 0.012 * breath * shoulder
+    let dy = 0.012 * breath * ribs - angle * (p.z - 0.31)
+    let dz = angle * (p.y - 0.735)
+    emberclaw.v3(p.x * 0.008 * breath * ribs, dy, dz)
+}
+
+priv fn arm_envelope(p: emberclaw.V3, side: f32) -> f32 {
+    let pts = emberclaw.v5_wing_pts(side)
+    let axis = pts.elbow.sub(pts.shoulder)
+    let t = clamp(p.sub(pts.shoulder).dot(axis) / axis.dot(axis), 0.0, 1.0)
+    let center = pts.shoulder.add(axis.mul(t))
+    let radius = emberclaw.lerpf(emberclaw.LIMB_RADII[0], emberclaw.LIMB_RADII[2], t)
+        + emberclaw.LIMB_RADIUS_OFFSET
+    1.0 - smooth(radius * 1.05, radius * 1.35, p.sub(center).length())
+}
+
+/// Shared body/wing load field. Endpoint values are identical on either side
+/// of the OBJ seam; the V5 left/right lever amplitudes remain intentionally
+/// asymmetric, and both carpi are exact zero anchors.
+pub fn arm_load_delta(p: emberclaw.V3, side: f32, c: Controls) -> emberclaw.V3 {
+    let pts = emberclaw.v5_wing_pts(side)
+    let sd = if side > 0.0 { 1.0 } else { -1.0 }
+    let side_scale = if side > 0.0 { 1.0 } else { 0.78 }
+    let load = clamp(c.load, -1.0, 1.0)
+    let sw = weight(p, pts.shoulder, 0.24)
+    let ew = weight(p, pts.elbow, 0.25)
+    let shoulder_dx = -sd * 0.005 * side_scale * load * sw
+    let elbow_dx = -sd * 0.009 * side_scale * load * ew
+    let elbow_dy = -0.004 * side_scale * load * ew
+    emberclaw.v3(shoulder_dx + elbow_dx, elbow_dy, 0.0)
+}
+
+pub fn body_delta(p: emberclaw.V3, c: Controls) -> emberclaw.V3 {
+    let pelvis = weight(p, emberclaw.v3(0.0, 0.68, -0.40), 0.38)
+    let neck_arc = smooth(0.18, 0.56, p.z) * smooth(0.62, 0.90, p.y)
+    let neck_follow = 0.022 * clamp(c.neck, -1.0, 1.0) * neck_arc
+    let settle_y = -0.010 * clamp(c.settle, -1.0, 1.0) * pelvis
+    let both_arm_load = arm_load_delta(p, 1.0, c).add(arm_load_delta(p, -1.0, c))
+    breath_delta(p, c).add(both_arm_load)
+        .add(emberclaw.v3(neck_follow,
+            settle_y + 0.004 * clamp(c.neck, -1.0, 1.0) * neck_arc, 0.0))
+}
+
+/// Head-follow is the only head transform. Never add `body_delta` to head groups.
+pub fn head_delta(c: Controls) -> emberclaw.V3 {
+    emberclaw.v3(0.022 * clamp(c.neck, -1.0, 1.0), 0.004 * clamp(c.neck, -1.0, 1.0), 0.0)
+}
+
+pub fn wing_delta(p: emberclaw.V3, side: f32, c: Controls) -> emberclaw.V3 {
+    let envelope = arm_envelope(p, side)
+    let shared_load = arm_load_delta(p, 1.0, c).add(arm_load_delta(p, -1.0, c))
+    breath_delta(p, c).mul(envelope).add(shared_load)
+}
+
+priv fn skip_ws(data: [u8], i_in: u64, end: u64) -> u64 {
+    let i = i_in
+    while i < end && (data[i] == 32u8 || data[i] == 9u8) { i += 1 }
+    i
+}
+
+priv fn token_end(data: [u8], i_in: u64, end: u64) -> u64 {
+    let i = i_in
+    while i < end && data[i] != 32u8 && data[i] != 9u8 { i += 1 }
+    i
+}
+
+priv fn number(data: [u8], a: u64, b: u64) -> f32 {
+    (std.num.parse_f64(std.text.from_utf8_slice(data[a..b]) ?? "0") ?? 0.0).to_f32()
+}
+
+priv fn triple(data: [u8], start: u64, end: u64) -> emberclaw.V3 {
+    let a = skip_ws(data, start, end)
+    let b = token_end(data, a, end)
+    let d = skip_ws(data, b, end)
+    let e = token_end(data, d, end)
+    let f = skip_ws(data, e, end)
+    let g = token_end(data, f, end)
+    emberclaw.v3(number(data, a, b), number(data, d, e), number(data, f, g))
+}
+
+pub fn group_delta(name: str, p: emberclaw.V3, c: Controls) -> emberclaw.V3 {
+    if name == "body" { return body_delta(p, c) }
+    if name == "head" || name == "jaw" || name == "teeth_head" || name == "teeth_jaw"
+        || name == "horns" || name == "eyelids" || name.starts_with("eye_")
+        || name.starts_with("pupil_") || name.starts_with("face") {
+        return head_delta(c)
+    }
+    if name == "torso_plates" || name == "neck_plates" {
+        return body_delta(p, c)
+    }
+    if name.starts_with("wing_r") || name == "wing_leading_web_r" {
+        return wing_delta(p, 1.0, c)
+    }
+    if name.starts_with("wing_l") || name == "wing_leading_web_l" {
+        return wing_delta(p, -1.0, c)
+    }
+    if name.starts_with("tail_") {
+        let w = 1.0 - smooth(-1.70, -0.58, p.z)
+        return emberclaw.v3(-0.12 * clamp(c.tail, -1.0, 1.0) * w, 0.0, 0.0)
+    }
+    if name == "leg_r" || name == "leg_l" || name == "leg_claws_r"
+        || name == "leg_claws_l" || name == "thigh_scutes" {
+        let planted = 1.0 - smooth(0.015, 0.09, p.y)
+        let pelvis = weight(p, emberclaw.v3(0.0, 0.68, -0.40), 0.38)
+        return emberclaw.v3(0.0, -0.010 * clamp(c.settle, -1.0, 1.0) * pelvis * (1.0 - planted), 0.0)
+    }
+    emberclaw.v3(0.0, 0.0, 0.0)
+}
+
+/// Applies one target to an OBJ while retaining every non-position record and index.
+pub fn target(source: [u8], c: Controls) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(source.len)
+    let active: str = ""
+    let i = 0u64
+    while i < source.len {
+        let start = i
+        while i < source.len && source[i] != 10u8 { i += 1 }
+        let end = i
+        let newline = i < source.len
+        if newline { i += 1 }
+        let clean_end = if end > start && source[end - 1u64] == 13u8 { end - 1u64 } else { end }
+        if clean_end - start >= 2u64 && source[start] == 111u8 && source[start + 1u64] == 32u8 {
+            let a = skip_ws(source, start + 2u64, clean_end)
+            active = std.text.from_utf8_slice(source[a..clean_end]) ?? ""
+            out.push_bytes(source[start..end])
+        } else if clean_end - start >= 2u64 && source[start] == 118u8 && source[start + 1u64] == 32u8 {
+            let p = triple(source, start + 2u64, clean_end)
+            let q = p.add(group_delta(active, p, c))
+            out.push_str("v ${q.x} ${q.y} ${q.z}")
+        } else {
+            out.push_bytes(source[start..end])
+        }
+        if newline { out.push_byte(10u8) }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn same_topology(a: [u8], b: [u8]) -> bool {
+    emberclaw.v5_haunch.topology_preserved(a, b)
+        && emberclaw.v5_compact.valid_indices(b)
+}
+
+test "continuous arm and wing seam share breath and load deltas on both V5 sides" {
+    let breath = Controls { breath: 0.7, neck: 0.0, load: 0.0, settle: 0.0, tail: 0.0 }
+    let load = Controls { breath: 0.0, neck: 0.0, load: 0.8, settle: 0.0, tail: 0.0 }
+    for side in [-1.0f32, 1.0] {
+        let pts = emberclaw.v5_wing_pts(side)
+        let body_shoulder_b = body_delta(pts.shoulder, breath)
+        let wing_shoulder_b = wing_delta(pts.shoulder, side, breath)
+        let body_elbow_b = body_delta(pts.elbow, breath)
+        let wing_elbow_b = wing_delta(pts.elbow, side, breath)
+        assert body_shoulder_b.sub(wing_shoulder_b).length() < 0.000001
+        assert body_elbow_b.sub(wing_elbow_b).length() < 0.000001
+        let body_shoulder_l = body_delta(pts.shoulder, load)
+        let wing_shoulder_l = wing_delta(pts.shoulder, side, load)
+        let body_elbow_l = body_delta(pts.elbow, load)
+        let wing_elbow_l = wing_delta(pts.elbow, side, load)
+        assert body_shoulder_l.sub(wing_shoulder_l).length() < 0.000001
+        assert body_elbow_l.sub(wing_elbow_l).length() < 0.000001
+        assert wing_delta(pts.wrist, side, load).length() == 0.0
+    }
+}
+
+test "channel amplitudes clamp for body head wing tail and planted contacts" {
+    let over = Controls { breath: 4.0, neck: 4.0, load: 4.0, settle: 4.0, tail: 4.0 }
+    let maxed = Controls { breath: 1.0, neck: 1.0, load: 1.0, settle: 1.0, tail: 1.0 }
+    let p = emberclaw.v3(0.2, 0.73, 0.30)
+    assert body_delta(p, over).sub(body_delta(p, maxed)).length() < 0.000001
+    assert head_delta(over).sub(head_delta(maxed)).length() == 0.0
+    assert wing_delta(p, 1.0, over).sub(wing_delta(p, 1.0, maxed)).length() < 0.000001
+    let tail = emberclaw.v3(0.0, 0.4, -1.5)
+    assert group_delta("tail_6", tail, over).sub(group_delta("tail_6", tail, maxed)).length() == 0.0
+    let claw = emberclaw.v3(0.2, 0.0, -0.5)
+    assert group_delta("leg_claws_r", claw, over).length() == 0.0
+    let wrists = emberclaw.v5_wing_pts(-1.0).wrist
+    assert wing_delta(wrists, -1.0, over).length() == 0.0
+}
+
+test "OBJ group policy matches V5 head eyes and tail names" {
+    let c = Controls { breath: 0.0, neck: 1.0, load: 0.0, settle: 0.0, tail: 1.0 }
+    let p = emberclaw.v3(0.0, 1.0, 0.8)
+    assert group_delta("head", p, c).sub(head_delta(c)).length() == 0.0
+    assert group_delta("jaw", p, c).sub(head_delta(c)).length() == 0.0
+    assert group_delta("eye_iris_r", p, c).sub(head_delta(c)).length() == 0.0
+    assert group_delta("pupil_l", p, c).sub(head_delta(c)).length() == 0.0
+    assert group_delta("tail_6", emberclaw.v3(0.0, 0.4, -1.5), c).x < 0.0
+}
+
