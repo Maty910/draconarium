@@ -1,0 +1,60 @@
+/// Seam metrics of a V5 family (read-only). Usage:
+///   blood run emberclaw.v5_tailseam_check.main -- BODY.obj PARTS.obj
+/// Prints, in millimetres: for each of the first rings of tail_0 the largest
+/// radial lip over the body/thigh outer surface (positive = stands proud), and
+/// the distance between tail_0's rim ring and tail_1's first ring.
+namespace emberclaw.v5_tailseam_check
+
+pub fn report(body_obj: [u8], parts: [u8]) -> str {
+    let tris = emberclaw.v5_tailseam.reference(body_obj, parts)
+    let t0 = emberclaw.v5_tailseam.scan(parts, "tail_0", [], -2.0, 2.0)
+    let t1 = emberclaw.v5_tailseam.scan(parts, "tail_1", [], -2.0, 2.0)
+    let out: str = ""
+    let n = emberclaw.v5_tailseam.RING_SIZE
+    for j in 0..14u64 {
+        let cx = 0.0f32
+        let cy = 0.0f32
+        for k in 0..n { cx += t0.tail_pos[j * n + k].x; cy += t0.tail_pos[j * n + k].y }
+        cx = cx / n.to_f32()
+        cy = cy / n.to_f32()
+        let worst = -1000.0f32
+        for k in 0..n {
+            let p = t0.tail_pos[j * n + k]
+            let vx = p.x - cx
+            let vy = p.y - cy
+            let rt = std.f32.sqrt(vx * vx + vy * vy)
+            let ru = emberclaw.v5_tailseam.outer_radius(tris, cx, cy, vx / rt, vy / rt, p.z)
+            if ru > 0.0 {
+                let lip = (rt - ru) * 1000.0
+                if lip > worst { worst = lip }
+            }
+        }
+        out.push("front ring ${j}: max lip over body/thigh = ${worst.to_i64()} mm\n")
+    }
+    let last = emberclaw.v5_tailseam.RING_COUNT - 1u64
+    let dmax = 0.0f32
+    let dmin = 1000.0f32
+    for k in 0..n {
+        let p = t0.tail_pos[last * n + k]
+        let best = 1.0e9f32
+        for q in 0..n {
+            let d = p.sub(t1.tail_pos[q]).length()
+            if d < best { best = d }
+        }
+        if best * 1000.0 > dmax { dmax = best * 1000.0 }
+        if best * 1000.0 < dmin { dmin = best * 1000.0 }
+    }
+    out.push("rear joint tail_0 rim -> tail_1 ring 0: min ${dmin.to_i64()} mm, max ${dmax.to_i64()} mm\n")
+    out
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 2u64 { std.sys.Stdio.eprintln("usage: ... -- BODY.obj PARTS.obj"); return 2u8 }
+        let body: Vec<u8> = try { std.sys.Fs.read(args[0])? } catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cannot read body"); return 1u8 } }
+        let parts: Vec<u8> = try { std.sys.Fs.read(args[1])? } catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cannot read parts"); return 1u8 } }
+        std.sys.Stdio.write_out(report(body.view_of(), parts.view_of())) catch { e => { let _ = e } }
+        0u8
+    }
+}
