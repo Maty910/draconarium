@@ -1,0 +1,516 @@
+namespace emberclaw.guard_tests
+
+priv fn near(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.abs(a - b) <= tol
+}
+
+priv fn near_v3(a: emberclaw.V3, b: emberclaw.V3, tol: f32) -> bool {
+    a.sub(b).length() <= tol
+}
+
+priv fn block(name: str, base: u64, ox: f32, oy: f32, oz: f32) -> str {
+    let s: str = "o ${name}\ng ${name}\nusemtl mat_${name}\ns off\n"
+    s.push("v ${ox} ${oy} ${oz}\n")
+    s.push("v ${ox + 0.1} ${oy} ${oz}\n")
+    s.push("v ${ox} ${oy + 0.08} ${oz + 0.06}\n")
+    for _ in 0..3u64 {
+        s.push("vt 0.0 0.0\n")
+    }
+    for _ in 0..3u64 {
+        s.push("vn 0.0 -0.6 0.8\n")
+    }
+    let a = base
+    let b = base + 1u64
+    let c = base + 2u64
+    s.push("f ${a}/${a}/${a} ${b}/${b}/${b} ${c}/${c}/${c}\n")
+    s
+}
+
+/// Synthetic fixed-parts OBJ with plates (one near HEAD_PIVOT), the untouched
+/// head family, both wing sets, hind legs/claws/thigh scutes and all tail segments.
+priv fn fixture_obj() -> str {
+    let s: str = "# guard fixture\nmtllib materials.mtl\n"
+    s.push(block("torso_plates", 1u64, 0.10, 0.40, -0.20))
+    s.push(block("neck_plates", 4u64, 0.00, 0.80, 0.62))
+    s.push(block("head", 7u64, 0.00, 1.10, 0.95))
+    s.push(block("eye_iris_r", 10u64, 0.20, 1.15, 1.05))
+    s.push(block("pupil_r", 13u64, 0.21, 1.16, 1.06))
+    s.push(block("jaw", 16u64, 0.05, 0.96, 0.95))
+    s.push(block("teeth_jaw", 19u64, 0.08, 0.98, 1.02))
+    s.push(block("horns", 22u64, 0.00, 1.20, 1.00))
+    s.push(block("eyelids", 25u64, 0.18, 1.19, 1.06))
+    s.push(block("wing_r_bones", 28u64, 0.60, 0.80, -0.30))
+    s.push(block("wing_r_membrane", 31u64, 0.40, 0.70, -0.60))
+    s.push(block("wing_leading_web_r", 34u64, 0.58, 0.30, 0.10))
+    s.push(block("wing_r_claws", 37u64, 0.50, 0.50, -0.40))
+    s.push(block("wing_l_bones", 40u64, -0.60, 0.80, -0.30))
+    s.push(block("wing_l_membrane", 43u64, -0.40, 0.70, -0.60))
+    s.push(block("wing_leading_web_l", 46u64, -0.55, 0.30, 0.10))
+    s.push(block("wing_l_claws", 49u64, -0.50, 0.50, -0.40))
+    s.push(block("thigh_scutes", 52u64, 0.30, 0.62, -0.40))
+    s.push(block("leg_r", 55u64, 0.25, 0.25, -0.40))
+    s.push(block("leg_l", 58u64, -0.25, 0.65, -0.40))
+    s.push(block("leg_claws_r", 61u64, 0.25, 0.00, -0.25))
+    s.push(block("leg_claws_l", 64u64, -0.25, 0.00, -0.35))
+    s.push(block("tail_0", 67u64, 0.00, 0.70, -0.56))
+    s.push(block("tail_1", 70u64, 0.03, 0.50, -0.90))
+    s.push(block("tail_2", 73u64, 0.08, 0.20, -1.15))
+    s.push(block("tail_3", 76u64, 0.15, 0.10, -1.40))
+    s.push(block("tail_4", 79u64, 0.30, 0.06, -1.60))
+    s.push(block("tail_5", 82u64, 0.60, 0.03, -1.85))
+    s.push(block("tail_6", 85u64, 0.85, 0.02, -1.65))
+    s
+}
+
+priv fn parse_vec_line(line: str) -> emberclaw.V3 {
+    let p = line.split(" ")
+    let x: f64 = std.num.parse_f64(p[1]) ?? 0.0
+    let y: f64 = std.num.parse_f64(p[2]) ?? 0.0
+    let z: f64 = std.num.parse_f64(p[3]) ?? 0.0
+    emberclaw.v3(x.to_f32(), y.to_f32(), z.to_f32())
+}
+
+priv fn parse_v_lines(text: str) -> Vec<emberclaw.V3> {
+    let out: Vec<emberclaw.V3> = Vec.new<emberclaw.V3>()
+    for line in text.lines() {
+        if line.starts_with("v ") {
+            out.push(parse_vec_line(line))
+        }
+    }
+    out
+}
+
+priv fn parse_vn_lines(text: str) -> Vec<emberclaw.V3> {
+    let out: Vec<emberclaw.V3> = Vec.new<emberclaw.V3>()
+    for line in text.lines() {
+        if line.starts_with("vn ") {
+            out.push(parse_vec_line(line))
+        }
+    }
+    out
+}
+
+priv fn v_objects(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let current = ""
+    for line in text.lines() {
+        if line.starts_with("o ") {
+            let parts = line.split(" ")
+            current = parts[1].clone()
+        } else if line.starts_with("v ") {
+            out.push(current.clone())
+        }
+    }
+    out
+}
+
+priv fn vn_objects(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let current = ""
+    for line in text.lines() {
+        if line.starts_with("o ") {
+            let parts = line.split(" ")
+            current = parts[1].clone()
+        } else if line.starts_with("vn ") {
+            out.push(current.clone())
+        }
+    }
+    out
+}
+
+priv fn first_v_index(text: str, group: str) -> u64 {
+    let current = ""
+    let idx = 0u64
+    for line in text.lines() {
+        if line.starts_with("o ") {
+            let parts = line.split(" ")
+            current = parts[1].clone()
+        } else if line.starts_with("v ") {
+            if current == group {
+                return idx
+            }
+            idx += 1u64
+        }
+    }
+    999_999u64
+}
+
+priv fn to_text(bytes: Vec<u8>) -> str fails { std.Malformed } {
+    std.text.from_utf8(bytes)?
+}
+
+priv fn nearest_index(m: emberclaw.Mesh, q: emberclaw.V3) -> u64 {
+    let best_i = 0u64
+    let best = 1.0e9f32
+    for i in 0..m.positions.len() {
+        let d = m.positions[i].sub(q).length()
+        if d < best {
+            best = d
+            best_i = i
+        }
+    }
+    best_i
+}
+
+test "guard_group_kind covers all 32 fixed-part groups" {
+    let torso: [str; 2] = ["torso_plates", "neck_plates"]
+    for n in torso {
+        assert emberclaw.guard_group_kind(n) == .Torso
+    }
+    let legs: [str; 5] = ["thigh_scutes", "leg_r", "leg_l", "leg_claws_r", "leg_claws_l"]
+    for n in legs {
+        assert emberclaw.guard_group_kind(n) == .Legs
+    }
+    let wing_l: [str; 4] = ["wing_l_bones", "wing_l_membrane", "wing_leading_web_l", "wing_l_claws"]
+    for n in wing_l {
+        assert emberclaw.guard_group_kind(n) == .WingLeft
+    }
+    let wing_r: [str; 4] = ["wing_r_bones", "wing_r_membrane", "wing_leading_web_r", "wing_r_claws"]
+    for n in wing_r {
+        assert emberclaw.guard_group_kind(n) == .WingRight
+    }
+    let tails: [str; 7] = ["tail_0", "tail_1", "tail_2", "tail_3", "tail_4", "tail_5", "tail_6"]
+    for n in tails {
+        assert emberclaw.guard_group_kind(n) == .Tail
+    }
+    let head: [str; 10] = ["head", "jaw", "teeth_head", "teeth_jaw", "horns", "eyelids",
+        "eye_iris_r", "eye_iris_l", "pupil_r", "pupil_l"]
+    for n in head {
+        assert emberclaw.guard_group_kind(n) == .HeadFixed
+    }
+    assert emberclaw.guard_group_kind("some_unknown") == .Fixed
+    assert emberclaw.guard_dir(.Left) == -1.0 && emberclaw.guard_dir(.Right) == 1.0
+}
+
+test "guard fields: planted wrists/feet, head-pivot fade, elbow bump, tail curve and flick" {
+    let up = emberclaw.HEAD_PIVOT
+    assert emberclaw.guard_envelope(up) == 0.0
+    assert emberclaw.guard_envelope(up.add(emberclaw.v3(0.0, -0.23, 0.0))) == 0.0
+    assert emberclaw.guard_envelope(up.add(emberclaw.v3(0.0, -0.46, 0.0))) == 1.0
+    assert emberclaw.guard_envelope(emberclaw.v3(0.0, 0.72, -0.10)) == 1.0
+    // Partial fade inside the upper-neck blend band.
+    let mid = emberclaw.guard_envelope(up.add(emberclaw.v3(0.0, -0.35, 0.0)))
+    assert mid > 0.1 && mid < 0.9
+    for side in [emberclaw.GuardSide.Left, emberclaw.GuardSide.Right] {
+        assert near_v3(emberclaw.guard_body_point(up, side), up, 1.0e-6)
+        assert near_v3(emberclaw.guard_torso_point(up, side), up, 1.0e-6)
+        // Torso centre: exact shift + drop; wrists and hands: exactly identity.
+        let c = emberclaw.v3(0.0, 0.72, 0.0)
+        let want = c.add(emberclaw.v3(emberclaw.guard_dir(side) * emberclaw.GUARD_SHIFT,
+            -emberclaw.GUARD_DROP, 0.0))
+        assert near_v3(emberclaw.guard_body_point(c, side), want, 1.0e-6)
+        assert near_v3(emberclaw.guard_torso_point(c, side), want, 1.0e-6)
+        assert near_v3(emberclaw.guard_body_point(emberclaw.WRIST_R, side), emberclaw.WRIST_R, 1.0e-6)
+        assert near_v3(emberclaw.guard_body_point(emberclaw.WRIST_L, side), emberclaw.WRIST_L, 1.0e-6)
+        // Legs: planted at/below 0.08, full shift/drop at 0.62+.
+        let foot = emberclaw.v3(0.25, 0.04, -0.30)
+        assert near_v3(emberclaw.guard_leg_point(foot, side), foot, 1.0e-6)
+        let hip = emberclaw.v3(0.25, 0.70, -0.40)
+        let hip_want = hip.add(emberclaw.v3(emberclaw.guard_dir(side) * emberclaw.GUARD_SHIFT,
+            -emberclaw.GUARD_DROP, 0.0))
+        assert near_v3(emberclaw.guard_leg_point(hip, side), hip_want, 1.0e-6)
+        // Tail: no displacement at the root, opposite side to weight, Y/Z untouched.
+        let root = emberclaw.v3(0.0, 0.70, -0.58)
+        assert near_v3(emberclaw.guard_tail_point(root, side), root, 1.0e-6)
+        let tip = emberclaw.v3(0.90, 0.02, -1.90)
+        let moved = emberclaw.guard_tail_point(tip, side)
+        let dx = moved.x - tip.x
+        assert near(dx, -emberclaw.guard_dir(side) * emberclaw.GUARD_TAIL_AMP, 1.0e-5)
+        assert near(moved.y, tip.y, 1.0e-7) && near(moved.z, tip.z, 1.0e-7)
+    }
+    // Elbow bump: loaded arm exactly GUARD_ELBOW_LOADED, unloaded GUARD_ELBOW_UNLOADED.
+    let er = emberclaw.wing_pts(1.0).elbow
+    let el = emberclaw.wing_pts(-1.0).elbow
+    let d_r = emberclaw.v3(0.33, 0.48, -0.81).unit()
+    let d_l = emberclaw.v3(-0.33, 0.48, -0.81).unit()
+    assert near_v3(emberclaw.guard_body_point(er, .Right).sub(er), d_r.mul(emberclaw.GUARD_ELBOW_LOADED), 1.0e-5)
+    assert near_v3(emberclaw.guard_body_point(er, .Left).sub(er), d_r.mul(emberclaw.GUARD_ELBOW_UNLOADED), 1.0e-5)
+    assert near_v3(emberclaw.guard_body_point(el, .Left).sub(el), d_l.mul(emberclaw.GUARD_ELBOW_LOADED), 1.0e-5)
+    assert near_v3(emberclaw.guard_body_point(el, .Right).sub(el), d_l.mul(emberclaw.GUARD_ELBOW_UNLOADED), 1.0e-5)
+    // Wing settle: only guard-left wing_l, rigid about WRIST_L; right wing untouched.
+    let wp = emberclaw.v3(-0.60, 0.80, -0.30)
+    assert near_v3(emberclaw.guard_wing_point(wp, .Right, -1.0), wp, 1.0e-7)
+    assert near_v3(emberclaw.guard_wing_point(wp, .Left, 1.0), wp, 1.0e-7)
+    assert near_v3(emberclaw.guard_wing_point(emberclaw.WRIST_L, .Left, -1.0), emberclaw.WRIST_L, 1.0e-6)
+    let wp2 = emberclaw.v3(-0.45, 0.40, -0.90)
+    let moved2 = emberclaw.guard_wing_point(wp2, .Left, -1.0)
+    assert moved2.sub(wp).length() > 0.005
+    assert near(moved2.sub(emberclaw.WRIST_L).length(), wp2.sub(emberclaw.WRIST_L).length(), 1.0e-5)
+    // Tail flick: anchored until x=0.46, tip moves +40 mm X and +75 mm Y.
+    let f0 = emberclaw.v3(0.40, 0.02, -1.6)
+    assert near_v3(emberclaw.tail_flick_point(f0), f0, 1.0e-7)
+    let ft = emberclaw.v3(0.94, 0.02, -1.6)
+    let fq = emberclaw.tail_flick_point(ft)
+    assert near(fq.x - ft.x, emberclaw.FLICK_SIDE, 1.0e-5)
+    assert near(fq.y - ft.y, emberclaw.FLICK_UP, 1.0e-5)
+}
+
+test "guard body: same topology/order as rest, planted hands, faded neck, smooth elbow, closed" {
+    let cfg = emberclaw.GridConfig { cell: 0.06, margin: 0.08, smooth_passes: 1u64 }
+    let rest = emberclaw.build_rest(cfg)?
+    let elbow_r = nearest_index(rest, emberclaw.wing_pts(1.0).elbow)
+    let elbow_l = nearest_index(rest, emberclaw.wing_pts(-1.0).elbow)
+    for side in [emberclaw.GuardSide.Left, emberclaw.GuardSide.Right] {
+        let g = emberclaw.apply_guard(rest, side)
+        assert g.positions.len() == rest.positions.len()
+        assert g.indices.len() == rest.indices.len()
+        for i in 0..rest.indices.len() {
+            assert g.indices[i] == rest.indices[i]
+        }
+        assert emberclaw.mesh_watertight(g)
+        assert emberclaw.mesh_connected(g)
+        assert emberclaw.mesh_signed_volume(g) > 0.4
+        let hands = 0u64
+        let neck_zero = 0u64
+        let moved = 0u64
+        let torso_tested = false
+        for i in 0..rest.positions.len() {
+            let p = rest.positions[i]
+            let q = g.positions[i]
+            assert near(g.normals[i].length(), 1.0, 1.0e-3)
+            let d = p.sub(q).length()
+            if d > 0.01 {
+                moved += 1u64
+            }
+            if p.sub(emberclaw.WRIST_R).length() < 0.20 || p.sub(emberclaw.WRIST_L).length() < 0.20 {
+                hands += 1u64
+                assert d < 1.0e-6
+            }
+            if p.sub(emberclaw.HEAD_PIVOT).length() < emberclaw.GUARD_NECK_FADE_LO {
+                neck_zero += 1u64
+                assert d < 1.0e-6
+            }
+            if !torso_tested && emberclaw.torso_weight(p) == 1.0 && emberclaw.guard_envelope(p) == 1.0
+                && p.z > -0.20 && p.z < 0.30 && std.f32.abs(p.x) < 0.08 {
+                torso_tested = true
+                assert near(q.x - p.x, emberclaw.guard_dir(side) * emberclaw.GUARD_SHIFT, 1.0e-4)
+                assert near(q.y - p.y, -emberclaw.GUARD_DROP, 1.0e-4)
+            }
+        }
+        assert hands > 50u64
+        assert neck_zero > 5u64
+        assert moved > 100u64
+        assert torso_tested
+        // Elbow flexion: loaded arm bends more than unloaded; both wrists stay planted.
+        let dr = g.positions[elbow_r].sub(rest.positions[elbow_r]).length()
+        let dl = g.positions[elbow_l].sub(rest.positions[elbow_l]).length()
+        if side == .Left {
+            assert dl > 0.011 && dl < 0.030
+            assert dr > 0.002 && dr < 0.011
+            assert dl > dr * 1.5
+        } else {
+            assert dr > 0.011 && dr < 0.030
+            assert dl > 0.002 && dl < 0.011
+            assert dr > dl * 1.5
+        }
+    }
+}
+
+test "guard parts: head/eyes untouched, plates faded at pivot, legs planted, wings aligned, tail opposite" {
+    let src_text = fixture_obj()
+    let src = std.bytes.of_str(src_text)
+    let sv = parse_v_lines(src_text)
+    let sn = parse_vn_lines(src_text)
+    let v_objs = v_objects(src_text)
+    let n_objs = vn_objects(src_text)
+    let mut_left: Vec<emberclaw.V3> = Vec.new<emberclaw.V3>()
+    let mut_right: Vec<emberclaw.V3> = Vec.new<emberclaw.V3>()
+    for side in [emberclaw.GuardSide.Left, emberclaw.GuardSide.Right] {
+        let out_text = to_text(emberclaw.guard_companion_bytes(src.view_of(), side))?
+        let sl = src_text.lines()
+        let ol = out_text.lines()
+        assert sl.len() == ol.len()
+        let current = ""
+        let left_bytes_same = 0u64
+        let head_bytes_same = 0u64
+        for i in 0..sl.len() {
+            let a = sl[i]
+            let b = ol[i]
+            if a.starts_with("o ") {
+                let parts = a.split(" ")
+                current = parts[1].clone()
+                assert a == b
+            } else if a.starts_with("f ") || a.starts_with("vt ") || a.starts_with("g ")
+                || a.starts_with("usemtl ") || a.starts_with("s ") || a.starts_with("#")
+                || a.starts_with("mtllib ") {
+                assert a == b
+            } else {
+                let kind = emberclaw.guard_group_kind(current)
+                let identity = kind == .HeadFixed || kind == .WingRight || kind == .Fixed
+                    || (kind == .WingLeft && side == .Right)
+                if identity {
+                    assert a == b
+                    if kind == .HeadFixed { head_bytes_same += 1u64 }
+                    if kind == .WingLeft { left_bytes_same += 1u64 }
+                }
+            }
+        }
+        assert head_bytes_same > 20u64
+        if side == .Right {
+            assert left_bytes_same > 20u64
+        }
+        let ov = parse_v_lines(out_text)
+        let on = parse_vn_lines(out_text)
+        assert ov.len() == sv.len() && on.len() == sn.len()
+        for i in 0..sv.len() {
+            let kind = emberclaw.guard_group_kind(v_objs[i])
+            match kind {
+                .Torso => assert near_v3(ov[i], emberclaw.guard_torso_point(sv[i], side), 1.0e-5)
+                .Legs => assert near_v3(ov[i], emberclaw.guard_leg_point(sv[i], side), 1.0e-5)
+                .WingLeft => assert near_v3(ov[i], emberclaw.guard_wing_point(sv[i], side, -1.0), 1.0e-5)
+                .Tail => assert near_v3(ov[i], emberclaw.guard_tail_point(sv[i], side), 1.0e-5)
+                .HeadFixed | .WingRight | .Fixed => assert near_v3(ov[i], sv[i], 1.0e-7)
+                .TailFlick => assert false
+            }
+        }
+        for i in 0..sn.len() {
+            let kind = emberclaw.guard_group_kind(n_objs[i])
+            if kind == .Torso || kind == .Legs || kind == .Tail || kind == .WingLeft {
+                assert near(on[i].length(), 1.0, 1.0e-3)
+                let want = emberclaw.guard_group_normal(sn[i], sv[i], kind, side)
+                assert near_v3(on[i], want, 1.0e-4)
+            } else {
+                assert near_v3(on[i], sn[i], 1.0e-7)
+            }
+        }
+        // Neck plates near HEAD_PIVOT fade to zero displacement while torso plates shift fully.
+        let torso_i = first_v_index(src_text, "torso_plates")
+        let neck_i = first_v_index(src_text, "neck_plates")
+        let full = std.f32.sqrt(emberclaw.GUARD_SHIFT * emberclaw.GUARD_SHIFT
+            + emberclaw.GUARD_DROP * emberclaw.GUARD_DROP)
+        assert near(ov[torso_i].sub(sv[torso_i]).length(), full, 2.0e-4)
+        let neck_hi = ov[neck_i].sub(sv[neck_i]).length()
+        assert neck_hi < full * 0.9 && neck_hi > full * 0.4
+        assert ov[neck_i + 2u64].sub(sv[neck_i + 2u64]).length() < full * 0.25
+        // Leg claws (y <= 0.08) are exactly planted; thigh scutes follow the shift.
+        let claw_i = first_v_index(src_text, "leg_claws_r")
+        assert near_v3(ov[claw_i], sv[claw_i], 1.0e-6)
+        let scute_i = first_v_index(src_text, "thigh_scutes")
+        assert ov[scute_i].sub(sv[scute_i]).length() > 0.03
+        // Tail: opposite lateral compensation, Y untouched; tail_0 root has zero shift.
+        let tail0 = first_v_index(src_text, "tail_0")
+        let tail6 = first_v_index(src_text, "tail_6")
+        assert near_v3(ov[tail0], sv[tail0], 1.0e-6)
+        let tdx = ov[tail6].x - sv[tail6].x
+        assert near(tdx, -emberclaw.guard_dir(side) * emberclaw.GUARD_TAIL_AMP, 0.03)
+        assert near(ov[tail6].y, sv[tail6].y, 1.0e-6)
+        assert near(ov[tail6].z, sv[tail6].z, 1.0e-6)
+        // Left wing is rigidly settled in guard-left across all four wing_l groups.
+        let wl_m = first_v_index(src_text, "wing_l_membrane")
+        let wl_b = first_v_index(src_text, "wing_l_bones")
+        let wl_c = first_v_index(src_text, "wing_l_claws")
+        let before = sv[wl_m].sub(sv[wl_b]).length()
+        let after = ov[wl_m].sub(ov[wl_b]).length()
+        assert near(before, after, 1.0e-5)
+        let before2 = sv[wl_m].sub(sv[wl_c]).length()
+        let after2 = ov[wl_m].sub(ov[wl_c]).length()
+        assert near(before2, after2, 1.0e-5)
+        if side == .Left {
+            assert ov[wl_m].sub(sv[wl_m]).length() > 0.005
+        } else {
+            assert near_v3(ov[wl_m], sv[wl_m], 1.0e-7)
+        }
+        // Face-normal / vertex-normal agreement on torso_plates (warped field).
+        let t1 = torso_i + 1u64
+        let t2 = torso_i + 2u64
+        let fnv = ov[t1].sub(ov[torso_i]).cross(ov[t2].sub(ov[torso_i]))
+        assert fnv.unit().dot(on[torso_i]) > 0.99
+        // Symmetry of the tail compensation between guard-left and guard-right.
+        if side == .Left {
+            for i in 0..ov.len() {
+                mut_left.push(ov[i])
+            }
+        } else {
+            for i in 0..ov.len() {
+                mut_right.push(ov[i])
+            }
+        }
+    }
+    for i in 0..mut_left.len() {
+        let kind = emberclaw.guard_group_kind(v_objs[i])
+        if kind == .Tail {
+            let dxl = mut_left[i].x - sv[i].x
+            let dxr = mut_right[i].x - sv[i].x
+            assert near(dxl, -dxr, 1.0e-5)
+            assert near(mut_left[i].y, mut_right[i].y, 1.0e-6)
+        }
+    }
+}
+
+test "write_guard_family writes all five OBJ files atomically with no temp leftovers" {
+    provide { std.sys.MemFs } {
+        let src_text = fixture_obj()
+        std.sys.Fs.write("emberclaw.obj", std.bytes.of_str(src_text))?
+        std.sys.Fs.make_dir_all("out")?
+        let cfg = emberclaw.GridConfig { cell: 0.11, margin: 0.08, smooth_passes: 0u64 }
+        let rest = emberclaw.build_rest(cfg)?
+        emberclaw.write_guard_family(rest, "emberclaw.obj", "out")?
+        let names: [str; 5] = ["guard-left.obj", "guard-right.obj", "guard-left-parts.obj",
+            "guard-right-parts.obj", "guard-flick-parts.obj"]
+        for name in names {
+            let path = std.path.join("out", name)
+            assert std.sys.Fs.exists(path)?
+            let text = std.sys.Fs.read_text(path)?
+            assert text.len() > 100u64
+        }
+        let left_text = std.sys.Fs.read_text("out/guard-left.obj")?
+        assert left_text == emberclaw.to_obj(emberclaw.apply_guard(rest, .Left))
+        let flick_text = std.sys.Fs.read_text("out/guard-flick-parts.obj")?
+        let expected_flick = to_text(emberclaw.flick_companion_bytes(std.bytes.of_str(src_text).view_of()))?
+        assert flick_text == expected_flick
+        // Exactly the five outputs remain: atomic temp files were renamed/removed.
+        let entries = std.sys.Fs.list("out")?
+        assert entries.len() == 5u64
+    }
+}
+
+test "flick companion moves only tail_5/tail_6 smoothly upward and outward" {
+    let src_text = fixture_obj()
+    let src = std.bytes.of_str(src_text)
+    let out_text = to_text(emberclaw.flick_companion_bytes(src.view_of()))?
+    let sl = src_text.lines()
+    let ol = out_text.lines()
+    assert sl.len() == ol.len()
+    let current = ""
+    let changed = 0u64
+    for i in 0..sl.len() {
+        let a = sl[i]
+        let b = ol[i]
+        if a.starts_with("o ") {
+            let parts = a.split(" ")
+            current = parts[1].clone()
+            assert a == b
+        } else if (current == "tail_5" || current == "tail_6")
+            && (a.starts_with("v ") || a.starts_with("vn ")) {
+            if a != b {
+                changed += 1u64
+            }
+        } else if a.starts_with("f ") || a.starts_with("vt ") || a.starts_with("g ")
+            || a.starts_with("usemtl ") || a.starts_with("s ") || a.starts_with("#")
+            || a.starts_with("mtllib ") || a.starts_with("o ") {
+            assert a == b
+        } else {
+            assert a == b
+        }
+    }
+    assert changed > 0u64
+    let sv = parse_v_lines(src_text)
+    let ov = parse_v_lines(out_text)
+    let v_objs = v_objects(src_text)
+    let on = parse_vn_lines(out_text)
+    for i in 0..sv.len() {
+        let kind = v_objs[i]
+        // Only tail_5/tail_6 differ at all (tail_0..tail_4 and every other group are verbatim).
+        if kind == "tail_5" || kind == "tail_6" {
+            assert near_v3(ov[i], emberclaw.tail_flick_point(sv[i]), 1.0e-5)
+        } else {
+            assert near_v3(ov[i], sv[i], 1.0e-7)
+        }
+    }
+    let tip = first_v_index(src_text, "tail_6")
+    assert ov[tip + 1u64].y - sv[tip + 1u64].y > 0.06
+    assert ov[tip + 1u64].x - sv[tip + 1u64].x > 0.03
+    for n in on {
+        assert near(n.length(), 1.0, 1.0e-3)
+    }
+}
