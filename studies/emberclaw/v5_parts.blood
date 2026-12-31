@@ -262,25 +262,78 @@ priv fn sector_distance_sq(p: emberclaw.V3, a: emberclaw.V3, b: emberclaw.V3) ->
     delta.dot(delta)
 }
 
-/// Sector interpolation assigns each 3D radial direction its own lane. Using
-/// unit directions rather than point-to-segment distance keeps the assignment
-/// constant from carpus to tip, so a falange cannot switch sectors mid-span.
-priv fn fan_sector_offset(p: emberclaw.V3, wrist: emberclaw.V3, side: f32, a: Anchors) -> f32 {
+/// V4 fan: a closed, nearly parallel finger bundle (reference: Aelia Petro / Dreadthorn folded).
+/// Each finger lane is rotated about the carpus to its own final elevation and rescaled to its own
+/// final length. The rotation is a quick ramp (FAN_ANGLE_START..FAN_ANGLE_END) so the finger is a
+/// straight rod instead of a swoop; the lane assignment keeps the sharp unit-direction weights of
+/// the source fan, while the length scale uses wide weights so the first-digit claw is not sheared.
+priv const FAN_LANE_ANGLE: [f32; 4] = [0.395, 0.314, 0.332, 0.218]
+priv const FAN_ANGLE_START: f32 = 0.50
+priv const FAN_ANGLE_END: f32 = 0.95
+priv const FAN_LANE_SCALE: [f32; 4] = [1.48, 1.05, 0.96, 1.22]
+priv const FAN_SCALE_START: f32 = 0.75
+priv const FAN_SCALE_END: f32 = 1.30
+/// Outward shift of the whole fan (m) so the folded fan clears the flank and thigh.
+priv const FAN_OUT: f32 = 0.10
+
+/// Festoons: between consecutive fingers the outer membrane is pulled toward the carpus by a
+/// smooth arc (sin^2 of the position between the two finger directions); depth is relative radial.
+priv const FAN_VALLEY: [f32; 3] = [0.09, 0.09, 0.20]
+priv const FAN_VALLEY_START: f32 = 1.00
+priv const FAN_VALLEY_END: f32 = 1.60
+priv const FAN_VALLEY_FADE_START: f32 = 3.00
+priv const FAN_VALLEY_FADE_END: f32 = 3.50
+
+priv fn fan_valley(p: emberclaw.V3, wrist: emberclaw.V3, side: f32, a: Anchors, radius: f32) -> f32 {
     let fingers = emberclaw.wing_pts(side).fingers
-    let offsets: [f32; 4] = [0.17, -0.16, -0.26, -0.35]
+    let d = p.sub(wrist)
+    let tp = std.f32.atan2(d.y, -d.z)
+    let th: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    for i in 0..4 {
+        let t = wing_base_point(fingers[i], side, a).sub(wrist)
+        th[i] = std.f32.atan2(t.y, -t.z)
+    }
+    let v = 0.0
+    for i in 0..3 {
+        let hi = th[i]
+        let lo = th[i + 1]
+        if hi > lo && tp <= hi && tp >= lo {
+            let u = (hi - tp) / (hi - lo)
+            let s = std.f32.sin(3.14159265 * u)
+            v = FAN_VALLEY[i] * s * s * smooth(FAN_VALLEY_START, FAN_VALLEY_END, radius)
+                * (1.0 - smooth(FAN_VALLEY_FADE_START, FAN_VALLEY_FADE_END, radius))
+        }
+    }
+    v
+}
+
+priv fn fan_lane_weights(p: emberclaw.V3, wrist: emberclaw.V3, side: f32, a: Anchors, eps: f32) -> [f32; 4] {
+    let fingers = emberclaw.wing_pts(side).fingers
     let weights: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
     let total = 0.0
     let direction = p.sub(wrist).unit()
     for i in 0..4 {
         let tip = wing_base_point(fingers[i], side, a)
         let delta = direction.sub(tip.sub(wrist).unit())
-        let distance = delta.dot(delta)
-        let denom = distance + 0.0004
+        let denom = delta.dot(delta) + eps
         weights[i] = 1.0 / (denom * denom)
         total += weights[i]
     }
+    for i in 0..4 { weights[i] = weights[i] / total }
+    weights
+}
+
+priv fn fan_lane_scale(p: emberclaw.V3, wrist: emberclaw.V3, side: f32, a: Anchors, radius: f32) -> f32 {
+    let w = fan_lane_weights(p, wrist, side, a, 0.0004)
+    let scale = 0.0
+    for i in 0..4 { scale += (FAN_LANE_SCALE[i] - 1.0) * w[i] }
+    scale * smooth(FAN_SCALE_START, FAN_SCALE_END, radius)
+}
+
+priv fn fan_sector_offset(p: emberclaw.V3, wrist: emberclaw.V3, side: f32, a: Anchors) -> f32 {
+    let w = fan_lane_weights(p, wrist, side, a, 0.0004)
     let offset = 0.0
-    for i in 0..4 { offset += offsets[i] * weights[i] / total }
+    for i in 0..4 { offset += FAN_LANE_ANGLE[i] * w[i] }
     offset
 }
 
@@ -361,14 +414,39 @@ priv fn i_lower_weight(angle: f32, radius: f32) -> f32 {
     band * smooth(0.72, 1.10, radius)
 }
 
-priv fn fan_from_c(c: emberclaw.V3, wrist: emberclaw.V3, side: f32, a: Anchors) -> emberclaw.V3 {
+
+/// Billow of the 2-3 panel: a soft outward bulge (m) that is 0 at fingers 2/3 and at the
+/// root/trailing edge, so the light models the panel instead of reading as a flat sail.
+priv const FAN_BILLOW: f32 = 0.04
+priv fn fan_billow(p: emberclaw.V3, wrist: emberclaw.V3, side: f32, a: Anchors, radius: f32) -> f32 {
+    let fingers = emberclaw.wing_pts(side).fingers
+    let d = p.sub(wrist)
+    let tp = std.f32.atan2(d.y, -d.z)
+    let t2 = wing_base_point(fingers[2], side, a).sub(wrist)
+    let t3 = wing_base_point(fingers[3], side, a).sub(wrist)
+    let hi = std.f32.atan2(t2.y, -t2.z)
+    let lo = std.f32.atan2(t3.y, -t3.z)
+    let v = 0.0
+    if hi > lo && tp <= hi && tp >= lo {
+        let u = (hi - tp) / (hi - lo)
+        let s = std.f32.sin(3.14159265 * u)
+        v = FAN_BILLOW * s * s * smooth(0.60, 1.20, radius) * (1.0 - smooth(1.50, 1.95, radius))
+    }
+    v
+}
+
+priv fn fan_from_c(c: emberclaw.V3, wrist: emberclaw.V3, side: f32, a: Anchors, valley: bool) -> emberclaw.V3 {
     let d = c.sub(wrist)
     let radius = std.f32.sqrt(d.y * d.y + d.z * d.z)
     let weight = fan_weight(d)
-    let angle = std.f32.atan2(d.y, -d.z) + fan_sector_offset(c, wrist, side, a) * weight
-    let radial_y = radius * std.f32.sin(angle) * (1.0 + FAN_RADIAL_GROW_Y * weight)
-    let radial_z = -radius * std.f32.cos(angle) * (1.0 + FAN_RADIAL_GROW_Z * weight)
-    wrist.add(emberclaw.v3(d.x,
+    let angle = std.f32.atan2(d.y, -d.z)
+        + fan_sector_offset(c, wrist, side, a) * smooth(FAN_ANGLE_START, FAN_ANGLE_END, radius)
+    let lane = (1.0 + fan_lane_scale(c, wrist, side, a, radius))
+        * (1.0 - if valley { fan_valley(c, wrist, side, a, radius) } else { 0.0 })
+    let radial_y = radius * lane * std.f32.sin(angle) * (1.0 + FAN_RADIAL_GROW_Y * weight)
+    let radial_z = -radius * lane * std.f32.cos(angle) * (1.0 + FAN_RADIAL_GROW_Z * weight)
+    wrist.add(emberclaw.v3(d.x + side * FAN_OUT * smooth(FAN_ANGLE_START, FAN_ANGLE_END, radius)
+            + (if valley { side * fan_billow(c, wrist, side, a, radius) } else { 0.0 }),
         radial_y + FAN_FOLD_DOWN * weight,
         radial_z + FAN_FOLD_BACK * weight))
 }
@@ -404,7 +482,8 @@ priv fn i_fan_from_c(c: emberclaw.V3, wrist: emberclaw.V3, side: f32, a: Anchors
 }
 
 priv fn q_to_style(q: emberclaw.V3, wrist: emberclaw.V3, side: f32, a: Anchors, style: u8) -> emberclaw.V3 {
-    if style == 2u8 { return fan_from_c(q, wrist, side, a) }
+    if style == 2u8 { return fan_from_c(q, wrist, side, a, true) }
+    if style == 6u8 { return fan_from_c(q, wrist, side, a, false) }
     let c = parts_c_point(q, wrist)
     if style == 3u8 { return h_fan_from_c(c, wrist, side, a) }
     if style == 4u8 { return i_fan_from_c(c, wrist, side, a) }
@@ -448,6 +527,7 @@ priv fn wing_point_dispatch(p: emberclaw.V3, s: f32, a: Anchors, style: u8) -> e
     if style == 0u8 { return wing_point(p, s, a) }
     if style == 1u8 { return wing_point_low(p, s, a) }
     if style == 3u8 { return wing_point_hooked(p, s, a) }
+    if style == 6u8 { return wing_point_style(p, s, a, 6u8) }
     if style == 4u8 { return wing_point_i(p, s, a) }
     wing_point_fan(p, s, a)
 }
@@ -589,7 +669,7 @@ priv fn wing_normal_style(
     if !extend { return base }
     let wrist = if s > 0.0 { a.wrist_r } else { a.wrist_l }
     let q = wing_base_point(p, s, a)
-    if style == 2u8 || style == 3u8 || style == 4u8 { return fan_style_normal(base, q, wrist, s, a, style) }
+    if style == 2u8 || style == 3u8 || style == 4u8 || style == 6u8 { return fan_style_normal(base, q, wrist, s, a, style) }
     let low = style == 1u8
     let d0 = q.sub(wrist)
     let old_axis = PARTS_C_SHIFT.unit()
@@ -755,6 +835,7 @@ priv fn adapt_bytes_style(
     let thigh_poses = plate_poses(source, "thigh_scutes", surface, normals)
     let mode = ""
     let wing_side = 1.0f32
+    let gstyle = style
     let wing_positions: Vec<emberclaw.V3> = Vec.new<emberclaw.V3>()
     let spar_source: Vec<emberclaw.V3> = Vec.new<emberclaw.V3>()
     let wing_normal_index = 0u64
@@ -777,6 +858,7 @@ priv fn adapt_bytes_style(
             wing_positions.clear()
             spar_source = if style == 2u8 && mode.ends_with("_bones") { object_points(source, mode) } else { Vec.new<emberclaw.V3>() }
             wing_normal_index = 0u64
+            gstyle = if style == 2u8 && !mode.ends_with("_membrane") { 6u8 } else { style }
             torso_normal_index = 0u64
             if mode == "torso_plates" || mode == "neck_plates" || mode == "thigh_scutes" {
                 plate_base = global_vertex
@@ -787,7 +869,7 @@ priv fn adapt_bytes_style(
             if is_wing(mode) { wing_positions.push(p) }
             let q = if is_wing(mode) {
                 let extend = is_distal_fan(mode)
-                if extend && spar_source.len() > 0u64 { spar_point(p, wing_positions.len() - 1u64, spar_source.view_of(), wing_side, anchors, style) } else if extend { wing_point_dispatch(p, wing_side, anchors, style) } else { wing_base_point(p, wing_side, anchors) }
+                if extend && spar_source.len() > 0u64 { spar_point(p, wing_positions.len() - 1u64, spar_source.view_of(), wing_side, anchors, gstyle) } else if extend { wing_point_dispatch(p, wing_side, anchors, gstyle) } else { wing_base_point(p, wing_side, anchors) }
             }
                 else if mode == "torso_plates" {
                     place_plate(p, torso_poses[global_vertex - plate_base])
@@ -809,7 +891,7 @@ priv fn adapt_bytes_style(
             let extend = is_distal_fan(mode)
             let p = if wing_normal_index < wing_positions.len() { wing_positions[wing_normal_index] }
                 else { if wing_side > 0.0 { anchors.wrist_r } else { anchors.wrist_l } }
-            let n = wing_normal_style(triple(source, start + 3u64, content_end), p, wing_side, anchors, extend, style)
+            let n = wing_normal_style(triple(source, start + 3u64, content_end), p, wing_side, anchors, extend, gstyle)
             wing_normal_index += 1u64
             out.push_str("vn ${n.x} ${n.y} ${n.z}\n")
         } else if len >= 3u64 && source[start] == 118u8 && source[start + 1u64] == 110u8

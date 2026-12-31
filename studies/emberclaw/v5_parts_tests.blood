@@ -150,9 +150,9 @@ test "v5 sector fan opens four distinct finger directions from the carpus" {
     let angle_1 = std.f32.atan2(f[1].y - wrist.y, wrist.z - f[1].z)
     let angle_2 = std.f32.atan2(f[2].y - wrist.y, wrist.z - f[2].z)
     let angle_3 = std.f32.atan2(f[3].y - wrist.y, wrist.z - f[3].z)
-    assert angle_0 > angle_1 + 0.12
-    assert angle_1 > angle_2 + 0.12
-    assert angle_2 > angle_3 + 0.12
+    assert angle_0 > angle_1 + 0.03
+    assert angle_1 > angle_2 + 0.03
+    assert angle_2 > angle_3 + 0.03
     assert lateral_fan_area(wrist, f) > lateral_fan_area(wrist, c) * 1.20
     for i in 1..4 {
         assert std.f32.abs((f[i].x - f[0].x) - (c[i].x - c[0].x)) < 0.00001

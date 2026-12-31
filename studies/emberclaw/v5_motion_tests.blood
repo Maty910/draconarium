@@ -80,3 +80,20 @@ test "combined shared arm field remains additive and carpi planted" {
         assert emberclaw.v5_motion.wing_delta(pts.wrist, side, combined).length() == 0.0
     }
 }
+
+test "fan flex rotates the distal fan rigidly about the planted carpus" {
+    let side = 1.0
+    let wrist = emberclaw.v5_wing_pts(side).wrist
+    let open = emberclaw.v5_motion.Controls { breath: 0.0, neck: 0.0, load: 1.0, settle: 0.0, tail: 0.0 }
+    let close = emberclaw.v5_motion.Controls { breath: 0.0, neck: 0.0, load: -1.0, settle: 0.0, tail: 0.0 }
+    assert emberclaw.v5_motion.fan_flex_delta(wrist, side, open).length() == 0.0
+    let tip = wrist.add(emberclaw.v3(0.0, 1.3, -1.3))
+    let moved = tip.add(emberclaw.v5_motion.fan_flex_delta(tip, side, open))
+    let back = tip.add(emberclaw.v5_motion.fan_flex_delta(tip, side, close))
+    // radius is preserved and the fingers open (higher) for +load, close for -load
+    assert std.f32.abs(moved.sub(wrist).length() - tip.sub(wrist).length()) < 0.0005
+    assert moved.y > tip.y && back.y < tip.y
+    // 0.06 rad of a ~1.84 m finger is roughly 11 cm of tip travel
+    assert emberclaw.v5_motion.fan_flex_delta(tip, side, open).length() > 0.09
+    assert emberclaw.v5_motion.fan_flex_delta(tip, side, open).length() < 0.13
+}

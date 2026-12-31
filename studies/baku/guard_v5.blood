@@ -152,9 +152,9 @@ priv fn h_eye_repositioned_center(side: f32) -> [f32; 3] {
     let source = h_eye_source_center(side)
     let forward = h_eye_forward()
     [
-        source[0] + forward[0] * 0.065,
-        source[1] + forward[1] * 0.065,
-        source[2] + forward[2] * 0.065,
+        source[0] + forward[0] * (-0.015),
+        source[1] + forward[1] * (-0.015),
+        source[2] + forward[2] * (-0.015),
     ]
 }
 
@@ -249,10 +249,29 @@ priv fn blink_extra(side: f32, angle: f32) -> Aff {
         aff_inv(head_aff0())))
 }
 
+/// Eye-gaze delta as a RIGID world rotation about the true iris-sphere center. The old form
+/// h0 * G * G0^-1 * h0^-1 conjugated the rotation with the head matrix, which carries the
+/// anisotropic head scale (1.55, 0.987, 1.55): the "rotation" sheared the iris sphere and pushed
+/// iris vertices up to about 1 cm outside the 0.135 m lid sphere (iris stripe through closed lids).
+/// Axes keep the same directions (head matrix applied to the local axes, re-orthonormalised).
+priv fn gaze_unit(v: [f32; 3]) -> [f32; 3] {
+    let l = std.f32.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+    [v[0] / l, v[1] / l, v[2] / l]
+}
+
 priv fn gaze_extra(side: f32, near: f32, up: f32, down: f32) -> Aff {
     let h0 = head_aff0()
-    aff_compose(h0, aff_compose(gaze_state_aff(side, near, up, down),
-        aff_compose(aff_inv(gaze0_aff(side)), aff_inv(h0))))
+    let hc = h_eye_repositioned_center(side)
+    let c = bvec(hc[0], hc[1], hc[2])
+    let az = gaze_unit(m_vec(h0.r, eye_axis_b(side, [0.0, 0.0, 1.0])))
+    let ax_raw = gaze_unit(m_vec(h0.r, eye_axis_b(side, [1.0, 0.0, 0.0])))
+    let d = ax_raw[0] * az[0] + ax_raw[1] * az[1] + ax_raw[2] * az[2]
+    let ax = gaze_unit([ax_raw[0] - d * az[0], ax_raw[1] - d * az[1], ax_raw[2] - d * az[2]])
+    let yaw = -0.18 * near + 0.12 * up - 0.11 * down - side * (0.027 + 0.042 * near)
+    let pitch = 0.105 * near - 0.16 * up + 0.18 * down
+    let state = aff_about2(c, az, yaw, ax, pitch)
+    let base = aff_about(c, az, -0.027 * side)
+    aff_compose(state, aff_inv(base))
 }
 
 priv const EYE_GROUPS: [str; 4] = ["eye_iris_r", "eye_iris_l", "pupil_r", "pupil_l"]
@@ -262,13 +281,43 @@ priv const HEAD_GROUPS: [str; 10] = [
     "eye_iris_r", "eye_iris_l", "pupil_r", "pupil_l", "eyelids",
 ]
 
+priv const TAU: f32 = 6.28318530717959
+
 priv fn ease(x: f32) -> f32 {
     let u = std.f32.clamp(x, 0.0, 1.0)
     u * u * (3.0 - 2.0 * u)
 }
 
-priv fn gesture(t: f32, start: f32, rise: f32, release: f32, fall: f32) -> f32 {
-    ease((t - start) / rise) * (1.0 - ease((t - release) / fall))
+/// Fast attack: peak speed early, zero velocity at both ends (C1).
+priv fn attack(x: f32) -> f32 {
+    let u = std.f32.clamp(x, 0.0, 1.0)
+    ease(1.0 - std.f32.pow(1.0 - u, 1.6))
+}
+
+/// Gentle departure: peak speed late, zero velocity at both ends (C1).
+priv fn leave(x: f32) -> f32 {
+    let u = std.f32.clamp(x, 0.0, 1.0)
+    ease(std.f32.pow(u, 1.3))
+}
+
+/// sin^2 pulse: zero value and zero velocity at both ends.
+priv fn bump(t: f32, start: f32, dur: f32) -> f32 {
+    let u = std.f32.clamp((t - start) / dur, 0.0, 1.0)
+    let s = std.f32.sin(3.14159265358979 * u)
+    s * s
+}
+
+/// 0 -> 1 with a tiny anticipation dip before `start`, a fast attack that peaks at
+/// 1 + os, then a slow settle back to 1 (velocity is zero at the peak, C1 joins).
+priv fn reach(t: f32, start: f32, rise: f32, settle: f32, os: f32, ant: f32) -> f32 {
+    let a = (1.0 + os) * attack((t - start) / rise)
+    let s = ease((t - start - rise) / settle)
+    a - os * s - ant * bump(t, start - 0.16, 0.16)
+}
+
+/// Asymmetric gesture: reach, hold (drift lives in the channel), slow return.
+priv fn gesture(t: f32, start: f32, rise: f32, settle: f32, os: f32, ant: f32, release: f32, fall: f32) -> f32 {
+    reach(t, start, rise, settle, os, ant) * (1.0 - leave((t - release) / fall))
 }
 
 priv fn phase(t: f32) -> f32 {
@@ -282,53 +331,101 @@ priv fn breath(t: f32) -> f32 {
     std.f32.clamp(0.50 + 0.32 * std.f32.sin(q) + 0.05 * std.f32.sin(2.0 * q - 0.45), 0.12, 0.88)
 }
 
+/// Eye saccades are fast (3-4 frames), no overshoot (weights stay in 0..1).
+/// [start, rise, release, fall] per focal hold.
+priv const EYE_EV: [f32; 12] = [
+    0.92, 0.10, 1.78, 0.34,
+    4.35, 0.12, 5.96, 0.50,
+    9.35, 0.09, 9.86, 0.25,
+]
+
+priv fn eye_ev(i: u64, t: f32) -> f32 {
+    let k = i * 4u64
+    gesture(t, EYE_EV[k], EYE_EV[k + 1u64], 0.05, 0.0, 0.0, EYE_EV[k + 2u64], EYE_EV[k + 3u64])
+}
+
 /// Uneven focal holds: left/near, then up/right, then a brief return glance.
 priv fn eyes(t: f32) -> [f32; 2] {
-    let a = gesture(t, 0.92, 0.12, 1.78, 0.38)
-    let b = gesture(t, 4.35, 0.16, 5.96, 0.56)
-    let c = gesture(t, 9.35, 0.10, 9.86, 0.25)
+    let a = eye_ev(0u64, t)
+    let b = eye_ev(1u64, t)
+    let c = eye_ev(2u64, t)
     [a, std.f32.clamp(b + c, 0.0, 1.0)]
 }
 
-/// Each neck section settles later than the eyes; roll never precedes yaw.
+/// Head turns lag the eyes by 0.16-0.20 s. [start, rise, settle, overshoot,
+/// anticipation, release, fall] per turn; attack is fast, settle is slow.
+priv const HEAD_EV: [f32; 21] = [
+    1.10, 0.34, 0.50, 0.07, 0.03, 2.10, 0.80,
+    4.55, 0.46, 0.60, 0.07, 0.03, 6.15, 0.90,
+    9.48, 0.28, 0.40, 0.06, 0.03, 10.30, 0.70,
+]
+
+/// Turn `i` delayed by `delay`; `stretch` slows rise/settle/return (distal sections).
+priv fn head_ev(i: u64, t: f32, delay: f32, stretch: f32) -> f32 {
+    let k = i * 7u64
+    gesture(t - delay, HEAD_EV[k], HEAD_EV[k + 1u64] * stretch, HEAD_EV[k + 2u64] * stretch,
+        HEAD_EV[k + 3u64], HEAD_EV[k + 4u64], HEAD_EV[k + 5u64], HEAD_EV[k + 6u64] * stretch)
+}
+
+/// Average of two delays: a soft, lagging, overlapped copy of the same turn.
+priv fn head_soft(i: u64, t: f32, d0: f32, d1: f32, stretch: f32) -> f32 {
+    0.5 * (head_ev(i, t, d0, stretch) + head_ev(i, t, d1, stretch))
+}
+
+priv fn turn3(t: f32, a: f32, b: f32, c: f32, d0: f32, d1: f32, stretch: f32) -> f32 {
+    a * head_soft(0u64, t, d0, d1, stretch)
+        + b * head_soft(1u64, t, d0, d1, stretch)
+        + c * head_soft(2u64, t, d0, d1, stretch)
+}
+
+/// Whole-cycle drift: integer cycles per 12 s (3,7,11 / 2,5,9 / 4,9), so it closes
+/// in value and velocity. Total about 1.5 deg yaw, 1.4 deg pitch, 0.7 deg roll.
+priv fn yaw_drift(t: f32) -> f32 {
+    let f = t / CYCLE
+    0.0140 * std.f32.sin(TAU * (3.0 * f) + 0.9)
+        + 0.0090 * std.f32.sin(TAU * (7.0 * f) + 2.1)
+        + 0.0045 * std.f32.sin(TAU * (11.0 * f) + 0.3)
+}
+
+priv fn pitch_drift(t: f32) -> f32 {
+    let f = t / CYCLE
+    0.0120 * std.f32.sin(TAU * (2.0 * f) + 1.7)
+        + 0.0080 * std.f32.sin(TAU * (5.0 * f) + 0.4)
+        + 0.0040 * std.f32.sin(TAU * (9.0 * f) + 2.6)
+}
+
+priv fn roll_drift(t: f32) -> f32 {
+    let f = t / CYCLE
+    0.0070 * std.f32.sin(TAU * (4.0 * f) + 0.2)
+        + 0.0045 * std.f32.sin(TAU * (9.0 * f) + 1.4)
+}
+
+/// Pitch lift that peaks mid-turn so yaw+pitch draw an arc, not two straight axes.
+priv fn pitch_arc(t: f32) -> f32 {
+    0.016 * bump(t, 1.12, 0.78) - 0.016 * bump(t, 4.60, 0.95) + 0.010 * bump(t, 9.50, 0.62)
+}
+
+/// Each neck section trails the head and the one before it; roll trails yaw
+/// (smaller amplitude); pitch follows yaw with a short delay and breath.
 priv fn gaze_neck(t: f32) -> [f32; 6] {
-    let a = gesture(t, 0.92, 0.12, 1.78, 0.38)
-    let b = gesture(t, 4.35, 0.16, 5.96, 0.56)
-    let c = gesture(t, 9.35, 0.10, 9.86, 0.25)
-    let yaw_a = gesture(t, 1.12, 0.42, 1.88, 0.62)
-    let yaw_b = gesture(t, 4.55, 0.54, 6.08, 0.78)
-    let yaw_c = gesture(t, 9.55, 0.34, 9.98, 0.46)
-    let base_a = gesture(t, 1.20, 0.50, 1.92, 0.68)
-    let base_b = gesture(t, 4.63, 0.62, 6.12, 0.84)
-    let base_c = gesture(t, 9.63, 0.42, 10.00, 0.50)
-    let mid_a = gesture(t, 1.32, 0.58, 1.98, 0.74)
-    let mid_b = gesture(t, 4.75, 0.68, 6.18, 0.90)
-    let mid_c = gesture(t, 9.75, 0.48, 10.04, 0.55)
-    let nape_a = gesture(t, 1.44, 0.64, 2.02, 0.80)
-    let nape_b = gesture(t, 4.87, 0.72, 6.24, 0.94)
-    let nape_c = gesture(t, 9.87, 0.52, 10.08, 0.60)
-    let pitch_a = gesture(t, 1.28, 0.58, 1.90, 0.76)
-    let pitch_b = gesture(t, 4.71, 0.66, 6.08, 0.88)
-    let pitch_c = gesture(t, 9.71, 0.44, 9.98, 0.54)
-    let roll_a = gesture(t, 1.34, 0.62, 2.02, 0.82)
-    let roll_b = gesture(t, 4.77, 0.70, 6.30, 0.94)
-    let roll_c = gesture(t, 9.77, 0.50, 10.10, 0.62)
-    let inhale_lag = 0.018 * std.f32.sin(phase(t - 0.22))
+    let a = eye_ev(0u64, t)
+    let b = eye_ev(1u64, t)
+    let c = eye_ev(2u64, t)
+    let inhale = 0.024 * std.f32.sin(phase(t - 0.10))
     [
         -0.16 * a + 0.11 * b + 0.07 * c,
-        -0.13 * yaw_a + 0.10 * yaw_b + 0.055 * yaw_c,
-        -0.09 * base_a + 0.075 * base_b + 0.040 * base_c,
-        -0.11 * mid_a + 0.085 * mid_b + 0.047 * mid_c,
-        -0.07 * nape_a + 0.055 * nape_b + 0.030 * nape_c,
-        0.035 * pitch_a - 0.055 * pitch_b + 0.018 * pitch_c + inhale_lag,
+        turn3(t, -0.13, 0.10, 0.055, 0.0, 0.0, 1.0) + yaw_drift(t),
+        turn3(t, -0.09, 0.075, 0.040, 0.08, 0.15, 1.15),
+        turn3(t, -0.11, 0.085, 0.047, 0.18, 0.28, 1.25),
+        turn3(t, -0.07, 0.055, 0.030, 0.30, 0.42, 1.35),
+        turn3(t, 0.035, -0.055, 0.018, 0.06, 0.13, 1.2) + pitch_arc(t) + pitch_drift(t) + inhale,
     ]
 }
 
 priv fn head_roll(t: f32) -> f32 {
-    0.085 * gesture(t, 1.34, 0.62, 2.02, 0.82)
-        - 0.060 * gesture(t, 4.77, 0.70, 6.30, 0.94)
-        + 0.035 * gesture(t, 9.77, 0.50, 10.10, 0.62)
-        + 0.024 * std.f32.sin(phase(t - 0.22))
+    turn3(t, 0.085, -0.060, 0.035, 0.16, 0.30, 1.1)
+        + roll_drift(t)
+        + 0.020 * std.f32.sin(phase(t - 0.22))
 }
 
 /// Slow carpal load is its own continuous cycle, not tied to gaze envelopes.
@@ -348,19 +445,41 @@ priv fn wing_folds(t: f32) -> [f32; 2] {
     carpal(t - 0.32)
 }
 
-/// Small tail counterbalance trails the carpal shift by 0.45 s.
+/// Tail counterbalance: trails the carpal shift by 0.45 s and follows the head
+/// turns with a slow, delayed, softened echo (0.45-0.65 s) for overlap.
 priv fn tail_counter(t: f32) -> f32 {
     let p = 6.28318530717959 * (t - 0.45) / CYCLE
-    -0.12 * std.f32.sin(p - 0.82) - 0.020 * std.f32.sin(2.0 * p + 0.22)
+    let echo = turn3(t, -0.13, 0.10, 0.055, 0.45, 0.65, 1.3) / 0.13
+    -0.095 * std.f32.sin(p - 0.82) - 0.014 * std.f32.sin(2.0 * p + 0.22) + 0.024 * echo
 }
 
+/// Lid progress e in 0..1 for one blink: eased close (0.15 s), brief closed hold
+/// (0.05 s), slower ease-out reopening (0.28 s). Progress, not shape-key weight.
+priv fn blink_one(t: f32, t0: f32, amp: f32) -> f32 {
+    let c = ease((t - t0) / 0.15)
+    let o = ease(1.0 - std.f32.pow(1.0 - std.f32.clamp((t - t0 - 0.20) / 0.28, 0.0, 1.0), 1.3))
+    amp * c * (1.0 - o)
+}
+
+/// Blink mapping for the 7 lid keys (emberclaw b=0, blink1of6..5of6, half b=3/6, close b=1):
+/// key k (1..6) has b_k = k/6 and weight w_k = max(0, 1 - 6 |b - k/6|): piecewise-linear in b,
+/// at most two keys non-zero, summing to 1 (the eyelid sweeps like a curtain at every b).
+priv fn lid_key_weight(k: u64, b: f32) -> f32 {
+    std.f32.max(0.0, 1.0 - 6.0 * std.f32.abs(b - k.to_f32() / 6.0))
+}
+
+priv const LID_KEY_NAMES: [str; 6] = ["V5Blink1", "V5Blink2", "V5Blink3", "V5Blink4", "V5Blink5", "V5Blink6"]
+priv const LID_KEY_FILES: [str; 6] = ["emberclaw-blink1of6.obj", "emberclaw-blink2of6.obj", "emberclaw-half.obj", "emberclaw-blink4of6.obj", "emberclaw-blink5of6.obj", "emberclaw-close.obj"]
+
+/// Three blink events per cycle: one idle, one opening the second gaze shift
+/// (lids shut as the eyes depart), and a soft double blink before the glance back.
+/// Events combine in lid-progress space, then map to the shape-key weight.
 priv fn blink(t: f32) -> f32 {
-    let a = gesture(t, 0.62, 0.075, 0.72, 0.17)
-    let b = gesture(t, 3.24, 0.085, 3.36, 0.19)
-    let c = gesture(t, 6.58, 0.080, 6.69, 0.18)
-    let d = gesture(t, 8.34, 0.090, 8.46, 0.20)
-    let e = gesture(t, 11.02, 0.080, 11.14, 0.18)
-    std.f32.clamp(a + b + c + d + e, 0.0, 1.0)
+    let a = blink_one(t, 0.50, 1.0)
+    let b = blink_one(t, 4.25, 1.0)
+    let c = blink_one(t, 8.30, 1.0)
+    let d = blink_one(t, 8.74, 0.70)
+    1.0 - (1.0 - a) * (1.0 - b) * (1.0 - c) * (1.0 - d)
 }
 
 /// [breath, gaze, head yaw, neck base/mid/nape, pitch, roll, carpal L/R,
@@ -415,17 +534,15 @@ priv fn verify_timing(frames: u32, fps: u32) needs { baku.Baku } fails { baku.Ba
     let blink_open = blink(0.30)
     let blink_closed = blink(0.70)
     let blink_reopen = blink(1.0)
-    let half_at_rest = 1.0 - std.f32.abs(2.0 * 0.0 - 1.0)
-    let close_at_rest = std.f32.max(0.0, 2.0 * 0.0 - 1.0)
-    let half_mid = 1.0 - std.f32.abs(2.0 * 0.5 - 1.0)
-    let close_mid = std.f32.max(0.0, 2.0 * 0.5 - 1.0)
-    let half_closed = 1.0 - std.f32.abs(2.0 * 1.0 - 1.0)
-    let close_closed = std.f32.max(0.0, 2.0 * 1.0 - 1.0)
+    let hat_rest = lid_key_weight(1u64, 0.0) + lid_key_weight(2u64, 0.0) + lid_key_weight(3u64, 0.0) + lid_key_weight(4u64, 0.0) + lid_key_weight(5u64, 0.0) + lid_key_weight(6u64, 0.0)
+    let hat_mid = lid_key_weight(3u64, 0.5)
+    let hat_mid_rest = lid_key_weight(2u64, 0.5) + lid_key_weight(4u64, 0.5) + lid_key_weight(6u64, 0.5)
+    let hat_closed = lid_key_weight(6u64, 1.0)
+    let hat_sum = lid_key_weight(2u64, 0.37) + lid_key_weight(3u64, 0.37)
     if early_eye < 0.7 || early_neck > 0.01 || delayed_neck < 0.05
         || blink_open > 0.01 || blink_closed < 0.8 || blink_reopen > 0.01
-        || half_at_rest != 0.0 || close_at_rest != 0.0
-        || half_mid != 1.0 || close_mid != 0.0
-        || half_closed != 0.0 || close_closed != 1.0 {
+        || hat_rest > 0.000001 || std.f32.abs(hat_mid - 1.0) > 0.000001 || hat_mid_rest > 0.000001 || std.f32.abs(hat_closed - 1.0) > 0.000001
+        || std.f32.abs(hat_sum - 1.0) > 0.000001 {
         baku.set_last_error("guard_v5 gesture timing FAILED: eye=${early_eye} neck_early=${early_neck} neck_delayed=${delayed_neck} blink=${blink_open}/${blink_closed}/${blink_reopen}")
         fail baku.BaError { status: baku.BA_ENGINE }
     }
@@ -554,7 +671,7 @@ priv fn verify_h_eye_pivots() -> [f32; 2] needs { baku.Baku } fails { baku.BaErr
     let left_axis = eye_axis_b(-1.0, [1.0, 0.0, 0.0])
     let right_axis_delta = vec3_distance(right_axis, [1.0, 0.0, 0.0])
     let left_axis_delta = vec3_distance(left_axis, [1.0, 0.0, 0.0])
-    if right_shift < 0.064 || right_shift > 0.068 || left_shift < 0.064 || left_shift > 0.068
+    if right_shift < 0.014 || right_shift > 0.016 || left_shift < 0.014 || left_shift > 0.016
         || right_axis_delta < 0.20 || left_axis_delta < 0.20 {
         baku.set_last_error("guard_v5 H eye pivots FAILED: shifts=${right_shift}/${left_shift} axis_delta=${right_axis_delta}/${left_axis_delta}")
         fail baku.BaError { status: baku.BA_ENGINE }
@@ -731,7 +848,7 @@ priv fn channel_weights(t: f32) -> [f32; 5] {
     let settle = 0.12 * std.f32.sin(p - 0.66) + 0.025 * std.f32.sin(2.0 * p + 0.18)
     let tail = std.f32.clamp(tail_counter(t) / 0.14, -1.0, 1.0)
     // The neck follows the delayed base/mid/nape response, not the instant eye cue.
-    let neck_follow = 0.42 * g[2] + 0.33 * g[3] + 0.20 * g[4] + 0.05 * g[5]
+    let neck_follow = 0.44 * g[2] + 0.35 * g[3] + 0.21 * g[4]
     [
         std.f32.clamp(breath(t), -1.0, 1.0),
         std.f32.clamp(neck_follow / 0.11, -1.0, 1.0),
@@ -923,9 +1040,15 @@ priv fn add_external_blink_key(s: baku.Scene, base: Vec<baku.Obj>, path: str, ke
 priv fn add_face_keys(s: baku.Scene, base: Vec<baku.Obj>, blink_target: str, blink_half: str) -> bool needs { baku.Baku } fails { baku.BaError } {
     let external_blink = !blink_target.is_empty()
     if external_blink {
-        add_external_blink_key(s, base, blink_target, "V5BlinkExternal")?
         if !blink_half.is_empty() {
-            add_external_blink_key(s, base, blink_half, "V5BlinkHalf")?
+            // 7-key lid set: the six non-open keys live next to blink_half (see MAPPING / V5_EYES_FINAL.md).
+            let kdir = std.path.parent(blink_half) ?? "."
+            for k in 0..6u64 {
+                let kpath = if k == 5u64 { blink_target.clone() } else { std.path.join(kdir, LID_KEY_FILES[k]) }
+                add_external_blink_key(s, base, kpath, LID_KEY_NAMES[k])?
+            }
+        } else {
+            add_external_blink_key(s, base, blink_target, "V5BlinkExternal")?
         }
     } else {
         let blink_r = add_face_blink_key(s, 1.0, "V5BlinkR")?
@@ -974,8 +1097,9 @@ priv fn key_face_pose(s: baku.Scene, frame: u32, t: f32, external_blink: bool, e
     if external_blink {
         if external_half {
             let b = blink(t)
-            key_named_weight(s, LID_GROUPS, "V5BlinkHalf", frame, 1.0 - std.f32.abs(2.0 * b - 1.0))?
-            key_named_weight(s, LID_GROUPS, "V5BlinkExternal", frame, std.f32.max(0.0, 2.0 * b - 1.0))?
+            for k in 1..=6u64 {
+                key_named_weight(s, LID_GROUPS, LID_KEY_NAMES[k - 1u64], frame, lid_key_weight(k, b))?
+            }
         } else {
             // Legacy blink_target remains a single close target weighted by b.
             key_named_weight(s, LID_GROUPS, "V5BlinkExternal", frame, blink(t))?
@@ -1100,8 +1224,11 @@ priv fn nearest_vertex_pair(a: Vec<f32>, b: Vec<f32>) -> [u64; 2] {
     [ai, bi]
 }
 
-/// The contract says load travels through elbows, not wrists/carpal or claws.
-/// Check the nearest bone/claw seam vertex on each side plus the whole claw mesh.
+/// Wings v4: load travels through the elbows AND flexes the distal fan rigidly about the
+/// planted carpus (`fan_flex_delta`, exactly 0 within 1.0 m of the carpus), so the claws at
+/// the finger tips move 5-10 cm with it. Contract now: the bone/claw seam must stay WELDED
+/// (displacement of the seam bone vertex equals that of its nearest claw vertex, < 2 mm gap),
+/// the claws move rigidly with the fan (< 0.15 m) and nothing tears.
 priv fn verify_carpal_load_isolation(s: baku.Scene, fps: u32) needs { baku.Baku } fails { baku.BaError } {
     let t = 144.0 / fps.to_f32()
     let load = channel_weights(t)[2]
@@ -1140,6 +1267,11 @@ priv fn verify_carpal_load_isolation(s: baku.Scene, fps: u32) needs { baku.Baku 
         let bone_eval = bones.read_evaluated_mesh()?.positions
         let claw_eval = claws.read_evaluated_mesh()?.positions
         let k = seam[0] * 3u64
+        let kc = seam[1] * 3u64
+        let gap_x = (bone_eval[k] - bone_rest[k]) - (claw_eval[kc] - claw_rest[kc])
+        let gap_y = (bone_eval[k + 1u64] - bone_rest[k + 1u64]) - (claw_eval[kc + 1u64] - claw_rest[kc + 1u64])
+        let gap_z = (bone_eval[k + 2u64] - bone_rest[k + 2u64]) - (claw_eval[kc + 2u64] - claw_rest[kc + 2u64])
+        let seam_gap = std.f32.sqrt(gap_x * gap_x + gap_y * gap_y + gap_z * gap_z)
         let carpal_delta = std.f32.sqrt(
             (bone_eval[k] - bone_rest[k]) * (bone_eval[k] - bone_rest[k])
             + (bone_eval[k + 1u64] - bone_rest[k + 1u64]) * (bone_eval[k + 1u64] - bone_rest[k + 1u64])
@@ -1147,12 +1279,151 @@ priv fn verify_carpal_load_isolation(s: baku.Scene, fps: u32) needs { baku.Baku 
         let claw_delta = max_delta(claw_rest, claw_eval)
         if carpal_delta > max_carpal_delta { max_carpal_delta = carpal_delta }
         if claw_delta > max_claw_delta { max_claw_delta = claw_delta }
-        if carpal_delta > 0.00001 || claw_delta > 0.00001 {
-            baku.set_last_error("guard_v5 load moved carpal seam/claws: side=${pair[0]} seam_delta=${carpal_delta} claw_delta=${claw_delta}")
+        if seam_gap > 0.002 || claw_delta > 0.15 {
+            baku.set_last_error("guard_v5 load tore carpal seam/claws: side=${pair[0]} seam_gap=${seam_gap} seam_delta=${carpal_delta} claw_delta=${claw_delta}")
             fail baku.BaError { status: baku.BA_ENGINE }
         }
     }
-    let _ = dbg("guard_v5 load isolation OK: load=${load} max_carpal_seam_delta=${max_carpal_delta} max_claw_delta=${max_claw_delta}")
+    let _ = dbg("guard_v5 load seam coherence OK: load=${load} max_carpal_seam_delta=${max_carpal_delta} max_claw_delta=${max_claw_delta}")
+}
+
+/// Least-squares sphere through a flat xyz list: returns [cx, cy, cz, r, rms].
+priv fn fit_sphere(pos: Vec<f32>) -> [f32; 5] {
+    let n = pos.len() / 3u64
+    let mx = 0.0f32
+    let my = 0.0f32
+    let mz = 0.0f32
+    for i in 0..n { mx += pos[i * 3u64]; my += pos[i * 3u64 + 1u64]; mz += pos[i * 3u64 + 2u64] }
+    mx = mx / n.to_f32()
+    my = my / n.to_f32()
+    mz = mz / n.to_f32()
+    let a: Vec<f32> = []
+    for i in 0..20u64 { a.push(0.0) }
+    for i in 0..n {
+        let x = pos[i * 3u64] - mx
+        let y = pos[i * 3u64 + 1u64] - my
+        let z = pos[i * 3u64 + 2u64] - mz
+        let row: [f32; 5] = [2.0 * x, 2.0 * y, 2.0 * z, 1.0, x * x + y * y + z * z]
+        for r in 0..4u64 {
+            for c in 0..4u64 { a[r * 5u64 + c] = a[r * 5u64 + c] + row[r] * row[c] }
+            a[r * 5u64 + 4u64] = a[r * 5u64 + 4u64] + row[r] * row[4u64]
+        }
+    }
+    for col in 0..4u64 {
+        let piv = col
+        for r in col..4u64 { if std.f32.abs(a[r * 5u64 + col]) > std.f32.abs(a[piv * 5u64 + col]) { piv = r } }
+        for c in 0..5u64 { let tmp = a[col * 5u64 + c]; a[col * 5u64 + c] = a[piv * 5u64 + c]; a[piv * 5u64 + c] = tmp }
+        let d = a[col * 5u64 + col]
+        for r in 0..4u64 {
+            if r != col {
+                let k = a[r * 5u64 + col] / d
+                for c in 0..5u64 { a[r * 5u64 + c] = a[r * 5u64 + c] - k * a[col * 5u64 + c] }
+            }
+        }
+    }
+    let cx = a[4u64] / a[0u64]
+    let cy = a[9u64] / a[6u64]
+    let cz = a[14u64] / a[12u64]
+    let kk = a[19u64] / a[18u64]
+    let r = std.f32.sqrt(std.f32.max(kk + cx * cx + cy * cy + cz * cz, 0.0))
+    let se = 0.0f32
+    for i in 0..n {
+        let dx = pos[i * 3u64] - mx - cx
+        let dy = pos[i * 3u64 + 1u64] - my - cy
+        let dz = pos[i * 3u64 + 2u64] - mz - cz
+        let e = std.f32.sqrt(dx * dx + dy * dy + dz * dz) - r
+        se += e * e
+    }
+    [cx + mx, cy + my, cz + mz, r, std.f32.sqrt(se / n.to_f32())]
+}
+
+/// Lid sphere radius (closed key) and the clearance the iris sphere (r 0.132) leaves to it.
+priv const LID_R_CLOSED: f32 = 0.135
+priv const IRIS_MARGIN_MIN: f32 = 0.0015
+
+/// Iris/pupil vs closed-lid check. For each eye: sphere fit of the iris vertices against the
+/// pivot used by the gaze keys (`h_eye_repositioned_center`), and the worst radial distance
+/// from that pivot of any iris/pupil vertex over every frame with blink b >= 0.5, using the
+/// exact additive shape-key blend of the two gaze keys (p + wn*dn + wu*du). Returns
+/// [max_radial_r, max_radial_l, fit_offset_r_mm, fit_offset_l_mm] and a text report.
+priv fn eye_blink_clearance(s: baku.Scene, frames: u32, fps: u32) -> (Vec<f32>, str) needs { baku.Baku } fails { baku.BaError } {
+    let out: Vec<f32> = []
+    let rep = ""
+    let fits: Vec<f32> = []
+    for si in 0..2u64 {
+        let side = if si == 0u64 { 1.0f32 } else { -1.0f32 }
+        let names: [str; 2] = if si == 0u64 { ["eye_iris_r", "pupil_r"] } else { ["eye_iris_l", "pupil_l"] }
+        let hc = h_eye_repositioned_center(side)
+        let c = bvec(hc[0], hc[1], hc[2])
+        let worst = 0.0f32
+        let worst_f = 0u32
+        let nz = 0.0f32
+        let nx = 0.0f32
+        let fit_off = 0.0f32
+        for ni in 0..2u64 {
+            let o = match s.find_object(names[ni])? {
+                .Some(o) => o,
+                .None => {
+                    baku.set_last_error("guard_v5 eye clearance missing ${names[ni]}")
+                    fail baku.BaError { status: baku.BA_ENGINE }
+                },
+            }
+            let pos = o.read_mesh()?.positions
+            if ni == 0u64 {
+                let f = fit_sphere(pos.clone())
+                let dx = f[0] - c[0]
+                let dy = f[1] - c[1]
+                let dz = f[2] - c[2]
+                fit_off = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+                rep.push("${names[0]}: fit center=[${f[0]}, ${f[1]}, ${f[2]}] r=${f[3]} rms=${f[4]} | pivot=[${c[0]}, ${c[1]}, ${c[2]}] offset=${fit_off * 1000.0} mm\n")
+            }
+            let pn = xf_points(gaze_extra(side, 1.0, 0.0, 0.0), pos.clone())
+            let pu = xf_points(gaze_extra(side, 0.0, 1.0, 0.0), pos.clone())
+            let nv = pos.len() / 3u64
+            for f in 0..frames {
+                let t = f.to_f32() / fps.to_f32()
+                if blink(t) < 0.5 { continue }
+                let g = eyes(t)
+                for i in 0..nv {
+                    let k = i * 3u64
+                    let qx = pos[k] + g[0] * (pn[k] - pos[k]) + g[1] * (pu[k] - pos[k]) - c[0]
+                    let qy = pos[k + 1u64] + g[0] * (pn[k + 1u64] - pos[k + 1u64]) + g[1] * (pu[k + 1u64] - pos[k + 1u64]) - c[1]
+                    let qz = pos[k + 2u64] + g[0] * (pn[k + 2u64] - pos[k + 2u64]) + g[1] * (pu[k + 2u64] - pos[k + 2u64]) - c[2]
+                    let r = std.f32.sqrt(qx * qx + qy * qy + qz * qz)
+                    if r > worst { worst = r; worst_f = f }
+                }
+            }
+            let rest = 0.0f32
+            for i in 0..(pos.len() / 3u64) {
+                let k = i * 3u64
+                let dx = pos[k] - c[0]
+                let dy = pos[k + 1u64] - c[1]
+                let dz = pos[k + 2u64] - c[2]
+                let r = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+                if r > rest { rest = r }
+            }
+            rep.push("  ${names[ni]}: rest max radial=${rest} | blink>=0.5 worst radial=${worst} at frame ${worst_f + 1u32} (lid sphere ${LID_R_CLOSED}) \n")
+        }
+        out.push(worst)
+        fits.push(fit_off)
+    }
+    out.push(fits[0] * 1000.0)
+    out.push(fits[1] * 1000.0)
+    (out, rep)
+}
+
+priv fn verify_blink_iris(s: baku.Scene, frames: u32, fps: u32) needs { baku.Baku } fails { baku.BaError } {
+    let res = eye_blink_clearance(s, frames, fps)?
+    let v = res.0
+    if baku.arg_bool("eyecheck_report", false) {
+        baku.set_last_error("EYECHECK ${res.1}")
+        fail baku.BaError { status: baku.BA_ENGINE }
+    }
+    if v[0] > LID_R_CLOSED - IRIS_MARGIN_MIN || v[1] > LID_R_CLOSED - IRIS_MARGIN_MIN || v[2] > 1.0 || v[3] > 1.0 {
+        baku.set_last_error("guard_v5 iris leaves the closed lid: radial R/L=${v[0]}/${v[1]} (max ${LID_R_CLOSED - IRIS_MARGIN_MIN}) pivot-vs-fit offset R/L=${v[2]}/${v[3]} mm\n${res.1}")
+        fail baku.BaError { status: baku.BA_ENGINE }
+    }
+    let _ = dbg("guard_v5 blink iris clearance OK: radial R/L=${v[0]}/${v[1]} fit offset=${v[2]}/${v[3]} mm")
 }
 
 priv fn verify_cycle_close(s: baku.Scene, base: Vec<baku.Obj>, frames: u32) needs { baku.Baku } fails { baku.BaError } {
@@ -1297,7 +1568,10 @@ priv fn run_scene(s: baku.Scene, frames: u32, fps: u32, max_delta_m: f32, do_ren
     append_missing(body_path, mut missing)
     append_missing(parts_path, mut missing)
     if !blink_target.is_empty() { append_missing(blink_target, mut missing) }
-    if !blink_half.is_empty() { append_missing(blink_half, mut missing) }
+    if !blink_half.is_empty() {
+        let kdir = std.path.parent(blink_half) ?? "."
+        for k in 0..5u64 { append_missing(std.path.join(kdir, LID_KEY_FILES[k]), mut missing) }
+    }
     if !blink_half.is_empty() && blink_target.is_empty() {
         baku.set_last_error("guard_v5 blink_half requires blink_target as the closed target")
         fail baku.BaError { status: baku.BA_INVALID_ARGUMENT }
@@ -1343,9 +1617,10 @@ priv fn run_scene(s: baku.Scene, frames: u32, fps: u32, max_delta_m: f32, do_ren
     verify_face_follow(s)?
     verify_evaluated_scene(s, base, fps)?
     verify_carpal_load_isolation(s, fps)?
+    verify_blink_iris(s, frames, fps)?
     verify_cycle_close(s, base, frames)?
     verify_face_cycle(s, frames)?
-    let blink_mode = if external_half { "external-half-close-eyelids-only" } else if external_blink { "external-close-eyelids-only" } else { "procedural-H-pivot" }
+    let blink_mode = if external_half { "external-7key-lids-only" } else if external_blink { "external-close-eyelids-only" } else { "procedural-H-pivot" }
     let _ = dbg("guard_v5 targets OK: body/parts pairs breath=${counts[0]}/${counts[1]} neck=${counts[2]}/${counts[3]} load=${counts[4]}/${counts[5]} settle=${counts[6]}/${counts[7]} tail=${counts[8]}/${counts[9]} blink_mode=${blink_mode} gaze_keys=once keyed_frames=${keyed} max_delta=${max_delta_m}")
     if do_render {
         if start_frame == 0u32 || end_frame < start_frame || end_frame > frames {

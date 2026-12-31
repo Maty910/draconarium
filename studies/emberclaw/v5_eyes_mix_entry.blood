@@ -1,0 +1,57 @@
+/// Review tool: emulate additive shape keys on the eyelids.
+/// blood run emberclaw.v5_eyes_mix_entry.main -- OPEN.obj OUT.obj KEY1.obj:W1 [KEY2.obj:W2 ...]
+/// Output = OPEN with eyelid v/vn = open + sum W_i (KEY_i - open); everything else verbatim.
+namespace emberclaw.v5_eyes_mix_entry
+
+priv fn lid_records(data: [u8], tag: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let active = ""
+    let text = std.text.from_utf8_slice(data) ?? ""
+    for line in text.lines() {
+        if line.starts_with("o ") { active = line.clone() }
+        else if active == "o eyelids" && line.starts_with(tag) { out.push(line.clone()) }
+    }
+    out
+}
+
+priv fn vec3(line: str, skip: u64) -> emberclaw.V3 {
+    let parts = line[skip..line.len()].trim().split(" ")
+    emberclaw.v3((std.num.parse_f64(parts[0]) ?? 0.0).to_f32(), (std.num.parse_f64(parts[1]) ?? 0.0).to_f32(), (std.num.parse_f64(parts[2]) ?? 0.0).to_f32())
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 3u64 { return 2u8 }
+        let open: Vec<u8> = try { std.sys.Fs.read(args[0])? } catch { std.sys.IoError { .. } => { return 1u8 } }
+        let ov = lid_records(open.view_of(), "v ")
+        let on = lid_records(open.view_of(), "vn ")
+        let pos: Vec<emberclaw.V3> = []
+        let nor: Vec<emberclaw.V3> = []
+        for i in 0..ov.len() { pos.push(vec3(ov[i], 2u64)) }
+        for i in 0..on.len() { nor.push(vec3(on[i], 3u64)) }
+        for a in 2..args.len() {
+            let kv = args[a].split(":")
+            let w = (std.num.parse_f64(kv[1]) ?? 0.0).to_f32()
+            if w == 0.0 { continue }
+            let kd: Vec<u8> = try { std.sys.Fs.read(kv[0])? } catch { std.sys.IoError { .. } => { return 1u8 } }
+            let kvv = lid_records(kd.view_of(), "v ")
+            let kvn = lid_records(kd.view_of(), "vn ")
+            for i in 0..ov.len() { pos[i] = pos[i].add(vec3(kvv[i], 2u64).sub(vec3(ov[i], 2u64)).mul(w)) }
+            for i in 0..on.len() { nor[i] = nor[i].add(vec3(kvn[i], 3u64).sub(vec3(on[i], 3u64)).mul(w)) }
+        }
+        let text = std.text.from_utf8_slice(open.view_of()) ?? ""
+        let out = std.bytes.Bytes.with_capacity(open.len())
+        let active = ""
+        let vi = 0u64
+        let ni = 0u64
+        for line in text.lines() {
+            if line.starts_with("o ") { active = line.clone(); out.push_str(line); out.push_str("\n") }
+            else if active == "o eyelids" && line.starts_with("v ") { out.push_str("v ${pos[vi].x} ${pos[vi].y} ${pos[vi].z}\n"); vi += 1u64 }
+            else if active == "o eyelids" && line.starts_with("vn ") { let n = nor[ni].unit(); out.push_str("vn ${n.x} ${n.y} ${n.z}\n"); ni += 1u64 }
+            else { out.push_str(line); out.push_str("\n") }
+        }
+        let ok: bool = try { std.sys.Fs.write_atomic(args[1], std.bytes.Bytes.into_vec(move out).view_of())?; true } catch { std.sys.IoError { .. } => false }
+        if ok { 0u8 } else { 1u8 }
+    }
+}

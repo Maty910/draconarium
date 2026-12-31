@@ -281,7 +281,7 @@ test "v5f clips the lateral socket into a blind recess and preserves its front a
         let temple_30 = eye.add(emberclaw.v3(0.084 * side, 0.0, 0.019))
         let temple_45 = eye.add(emberclaw.v3(0.084 * side, 0.0, 0.029))
         let gaze = emberclaw.v3(0.53, 0.055, 0.85).unit()
-        let front = eye.add(gaze.mul(0.075))
+        let front = emberclaw.v5_head.eye_seat_center(side).add(gaze.mul(0.075))
         assert emberclaw.v5_head.head_field_eval(field, temple_30) < 0.0
         assert emberclaw.v5_head.head_field_eval(field, temple_45) < 0.0
         assert emberclaw.v5_head.head_field_eval(field, front) > 0.004

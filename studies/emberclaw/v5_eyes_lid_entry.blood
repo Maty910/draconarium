@@ -1,0 +1,55 @@
+/// Usage:
+/// blood run emberclaw.v5_eyes_lid_entry.main -- FAMILY/emberclaw.obj OUTPUT_DIR
+/// Reads an already-built family emberclaw.obj (open eyes) and writes the four
+/// lid keys of the blink: blink1of6 .. blink5of6 (b=k/6, k=3 is -half)
+/// and -close (1.0). Only eyelid vertices/normals differ from the input.
+namespace emberclaw.v5_eyes_lid_entry
+
+pub fn run(input: str, output_dir: str, blend_b: f32) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let source: Vec<u8> = try { std.sys.Fs.read(input)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("v5 eyes lid: cannot read ${input}")
+            return 1u8
+        }
+    }
+    let made: bool = try { std.sys.Fs.make_dir_all(output_dir)?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+    if source.is_empty() || !made { return 1u8 }
+    let names: [str; 6] = ["emberclaw-blink1of6.obj", "emberclaw-blink2of6.obj", "emberclaw-half.obj", "emberclaw-blink4of6.obj", "emberclaw-blink5of6.obj", "emberclaw-close.obj"]
+    let base_sig = emberclaw.v5_eyes_final.topology_signature(source.view_of())
+    for i in 0..6u64 {
+        let key = emberclaw.v5_eyes_final.lid_key_obj(source.view_of(), i + 1u64)
+        let sig = emberclaw.v5_eyes_final.topology_signature(key.0.view_of())
+        if sig.0 != base_sig.0 || sig.1 != base_sig.1 || sig.2 != base_sig.2 || sig.3 != 1u64 || sig.4 != 32u64
+            || !emberclaw.v5_eyes_final.same_non_lid_payload(source.view_of(), key.0.view_of()) {
+            std.sys.Stdio.eprintln("v5 eyes lid: topology/payload validation failed for ${names[i]}")
+            return 1u8
+        }
+        let path = std.path.join(output_dir, names[i])
+        let ok: bool = try { std.sys.Fs.write_atomic(path, key.0.view_of())?; true } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !ok { return 1u8 }
+        std.sys.Stdio.write_out("v5 eyes lid: wrote ${path}\n") catch { e => { let _ = e } }
+    }
+    if blend_b >= 0.0 {
+        let blend = emberclaw.v5_eyes_final.lid_eval_obj(source.view_of(), blend_b)
+        let path = std.path.join(output_dir, "emberclaw-blend.obj")
+        let ok: bool = try { std.sys.Fs.write_atomic(path, blend.0.view_of())?; true } catch { std.sys.IoError { .. } => false }
+        if !ok { return 1u8 }
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 2u64 && args.len() != 3u64 {
+            std.sys.Stdio.eprintln("usage: blood run emberclaw.v5_eyes_lid_entry.main -- FAMILY/emberclaw.obj OUTPUT_DIR")
+            return 2u8
+        }
+        let b = if args.len() == 3u64 { (std.num.parse_f64(args[2]) ?? -1.0).to_f32() } else { -1.0 }
+        run(args[0].clone(), args[1].clone(), b)
+    }
+}

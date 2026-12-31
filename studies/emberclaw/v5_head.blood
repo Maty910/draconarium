@@ -278,9 +278,9 @@ pub fn temporal_base_field() -> emberclaw.Field {
     ]
     // Original eye globe shell is ~78.35 mm; 1.5 mm clearance avoids both
     // intersection and the dark annular gap produced by the old 93.8 mm seat.
-    let seat = 0.07985
+    let seat = seat_radius() / 1.55
     for side in [1.0f32, -1.0f32] {
-        let eye = eye_local_center(side)
+        let eye = eye_seat_center(side)
         for arc in [upper, lower] {
             let prev = emberclaw.v3(0.0, 0.0, 0.0)
             let prev_radius = 0.0f32
@@ -353,7 +353,7 @@ pub fn head_field_eval(field: emberclaw.Field, p: emberclaw.V3) -> f32 {
     let result = emberclaw.field_eval(field, p)
     for side in [1.0f32, -1.0f32] {
         let eye = eye_local_center(side)
-        let sphere = p.sub(eye).length() - 0.07985
+        let sphere = p.sub(eye_seat_center(side)).length() - seat_radius() / 1.55
         // The lateral view through the orbital aperture is intentional; stop
         // the blind pocket just beyond the measured lid arc.
         let lateral_limit = side * p.sub(eye).x - 0.070
@@ -702,6 +702,22 @@ priv const WEDGE_SNOUT: bool = false
 /// Pulls the outer end of both orbital rims inward and thickens them so the
 /// globe is framed by the orbit instead of reading as a disc on the cheek.
 priv const ORBIT_FIX: bool = true
+
+/// Sunk orbit: the spherical seat (cut) follows the sunk globe of v5_eyes_final
+/// (EYE_DEPTH metres behind the fitted source center along the eye forward axis,
+/// IRIS_RADIUS 0.132 + 1.5 mm clearance), so skin hugs the globe all around.
+/// Distances are world metres; SDF space is scaled by 1.55.
+priv const SEAT_DEPTH: f32 = -0.015
+priv const SEAT_RADIUS: f32 = 0.1335
+
+pub fn seat_depth() -> f32 { SEAT_DEPTH }
+pub fn seat_radius() -> f32 { SEAT_RADIUS }
+
+/// Center of the orbital seat sphere in SDF space.
+pub fn eye_seat_center(side: f32) -> emberclaw.V3 {
+    let c = eye_local_center(side)
+    emberclaw.v3(c.x, c.y, c.z + seat_depth() / 1.55)
+}
 
 /// Public dispatchers keep the old call sites unchanged.
 pub fn deform_head_vertex_i(p: emberclaw.V3) -> emberclaw.V3 {

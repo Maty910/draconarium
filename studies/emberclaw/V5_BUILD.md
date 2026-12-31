@@ -1,27 +1,29 @@
-# V5 pro family (current production, 2026-12-31)
+# V5 pro family, round 2 (current production, 2026-12-31)
 
-Released at `~/.local/share/draconarium/emberclaw-v5-pro/{family,channels}` (`SHA256SUMS` inside;
-`emberclaw-v5-release` is kept untouched). Integrates: pro-arms/pelvis, wings v7 (rigid bone rings
-rotated by tangent) and head v9 (`WEDGE_SNOUT=false`, `ORBIT_FIX=true`, head cell 0.0040).
+Released at `~/.local/share/draconarium/emberclaw-v5-pro2/{family,channels}` (`SHA256SUMS` inside;
+`emberclaw-v5-pro` and `emberclaw-v5-release` are kept untouched). Integrates: pro-arms/pelvis, wings v4.2 (long folded
+fan, fan flex with load), head v9 with sunk eyes (`EYE_DEPTH = -0.015`, see `V5_EYES_FINAL.md`), tail-root seam
+(`V5_TAILSEAM.md`) and the 7-key eyelid set.
 
 Pipeline (all scripted by `build-family.sh`, Blood 0.0.28, from the authentic V4-fine OBJ):
 
 ```
 v5_compose (i-head, v9 head) -> v5_compact_entry -> v5_triceps_entry
-  -> v5_arm_claws_entry -> v5_pelvis_entry -> v5_eyes_final_entry (open/half/close)
+  -> v5_arm_claws_entry -> v5_pelvis_entry -> v5_tailseam_entry (stage `seam`)
+  -> v5_eyes_final_entry (open/half/close) -> v5_eyes_lid_entry (stage `lids`: blink1of6, 2of6, 4of6, 5of6)
   -> v5_motion_entry --channels (10 body/parts targets of that exact pair)
 ```
 
 ```sh
 ./build-family.sh [OUT]   # defaults: WORK=~/.local/share/draconarium/emberclaw-v5-pro-build
 # HEAD_SRC=dir (v5_head.blood v5_head_tests.blood v5_eyes_final.blood) overrides the head on a copy of the sources
-# HEAD_VARIANT=i-head  V4=...  RUN_TESTS=1  FROM=compose|compact|tri|claws|pelvis|eyes|channels  CHECKS=0
+# HEAD_VARIANT=i-head  V4=...  RUN_TESTS=1  FROM=compose|compact|tri|claws|pelvis|seam|eyes|lids|channels  CHECKS=0
 ```
 
-Checks run by the script: 32 groups with faces in all three eye OBJs, `v5_pro_check` (triceps weld,
-`weld-check.txt`), wing/tail/body crossing audit (`tools/audit`, `audit-global.txt`: 0 wing-tail crossings).
-`family/` = `body.obj`, `emberclaw.obj`, `emberclaw-half.obj`, `emberclaw-close.obj` (same topology, 32 groups).
-Validation: `blood check`, `blood test --timeout 240` (106 tests), `blood lint`.
+Checks run by the script: 32 groups with faces in every `emberclaw*.obj`, `v5_pro_check` (triceps weld and wing-membrane parity,
+`weld-check.txt`), `v5_tailseam_check` (`tailseam-check.txt`: tail_0 lip over body/thigh and tail_0 to tail_1 joint), wing/tail/body crossing audit (`tools/audit`, `audit-global.txt`: 0 wing-tail crossings).
+`family/` = `body.obj`, `emberclaw.obj` and the 6 lids-only blink keys `emberclaw-blink1of6.obj`, `-blink2of6`, `-half` (b=3/6), `-blink4of6`, `-blink5of6`, `-close` (b=1): same topology, 32 groups. Key k has b=k/6 and weight `w_k = max(0, 1 - 6|b - k/6|)`.
+Validation: `blood check`, `blood test --timeout 240` (124 tests), `blood lint`.
 
 Animation scene: `renders/hito-3/baku/v5/entrega/guardia/render.sh` (pro material, preview lamps, planned keyframes
 via `scene/keyplan.blood`; setup ~1.3 min instead of ~11 min). Defaults point at this release.

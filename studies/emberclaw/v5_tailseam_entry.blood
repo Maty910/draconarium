@@ -1,0 +1,42 @@
+/// Apply the tail-root seam pass to finished V5 parts (post-pelvis, pre-eyes).
+/// Usage: blood run emberclaw.v5_tailseam_entry.main -- BODY.obj PARTS.obj OUT_DIR
+/// Writes OUT_DIR/body.obj (copy) and OUT_DIR/emberclaw.obj.
+namespace emberclaw.v5_tailseam_entry
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 3u64 {
+            std.sys.Stdio.eprintln("usage: blood run emberclaw.v5_tailseam_entry.main -- BODY.obj PARTS.obj OUT_DIR")
+            return 2u8
+        }
+        let body: Vec<u8> = try { std.sys.Fs.read(args[0])? } catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("tailseam: cannot read body"); return 1u8 }
+        }
+        let parts: Vec<u8> = try { std.sys.Fs.read(args[1])? } catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("tailseam: cannot read parts"); return 1u8 }
+        }
+        if !emberclaw.v5_compact.valid_indices(parts.view_of())
+            || emberclaw.v5_compact.visible_group_count(parts.view_of()) != 32u64 {
+            std.sys.Stdio.eprintln("tailseam: expected valid 32-group parts")
+            return 1u8
+        }
+        let result = emberclaw.v5_tailseam.adapt_obj(body.view_of(), parts.view_of())
+        if !emberclaw.v5_haunch.topology_preserved(parts.view_of(), result.view_of())
+            || !emberclaw.v5_compact.valid_indices(result.view_of())
+            || emberclaw.v5_compact.visible_group_count(result.view_of()) != 32u64 {
+            std.sys.Stdio.eprintln("tailseam: topology or group validation failed")
+            return 1u8
+        }
+        let made: bool = try { std.sys.Fs.make_dir_all(args[2])?; true } catch { std.sys.IoError { .. } => false }
+        if !made { std.sys.Stdio.eprintln("tailseam: cannot create ${args[2]}"); return 1u8 }
+        let ok: bool = try {
+            std.sys.Fs.write_atomic(std.path.join(args[2], "body.obj"), body.view_of())?
+            std.sys.Fs.write_atomic(std.path.join(args[2], "emberclaw.obj"), result.view_of())?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        if !ok { std.sys.Stdio.eprintln("tailseam: failed to write family"); return 1u8 }
+        std.sys.Stdio.write_out("wrote tail-seam family to ${args[2]}\n") catch { e => { let _ = e } }
+        0u8
+    }
+}

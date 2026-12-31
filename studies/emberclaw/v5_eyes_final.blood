@@ -23,6 +23,30 @@ priv const CLEARANCE: f32 = 0.003
 /// Spherical lid shell is the measured globe radius plus the 3 mm clearance.
 priv const LID_SPHERE_RADIUS: f32 = GLOBE_RY + CLEARANCE
 
+/// The incoming I/pelvis OBJ carries eyes baked 65 mm forward of the fitted
+/// globe centers (the "saltón" offset). That offset is only used to undo it.
+priv const BAKED_EYE_SHIFT: f32 = 0.065
+/// Sunk seat: eye/lid center along the common forward axis, measured from the
+/// fitted source center. Negative = behind the source center, i.e. the visible
+/// surface (apex = EYE_DEPTH + IRIS_RADIUS) sits about flush with the orbital rim.
+priv const EYE_DEPTH: f32 = -0.015
+/// Visible iris/cornea sphere. Same radius as the lid-shell basis, so the 3 mm
+/// clearance to the 0.135 lid cap is preserved at every angle.
+priv const IRIS_RADIUS: f32 = GLOBE_RY
+/// The source iris cap spans about 80 degrees; it is stretched to a full
+/// hemisphere so the visible aperture is entirely jade (never dark globe).
+priv const IRIS_SRC_CAP: f32 = 1.40
+priv const IRIS_CAP: f32 = 2.8
+/// Source pupil globe: polar angle up to which vertices form the visible pupil.
+priv const PUPIL_SRC_CAP: f32 = 0.55
+/// Vertical-oval juvenile pupil (angular half-widths on the iris sphere).
+priv const PUPIL_HALF_W: f32 = 0.33
+priv const PUPIL_HALF_H: f32 = 0.41
+priv const PUPIL_LIFT: f32 = 0.0007
+/// The rest of the dark globe is tucked this far under the iris surface.
+priv const PUPIL_SINK: f32 = 0.009
+priv const PUPIL_SNAP: f32 = 0.10
+
 priv fn skip_ws(data: [u8], i_in: u64, end: u64) -> u64 {
     let i = i_in
     while i < end && (data[i] == 32u8 || data[i] == 9u8) { i += 1 }
@@ -58,6 +82,10 @@ priv fn ocular_group(name: str) -> bool {
         || name == "pupil_r" || name == "pupil_l"
 }
 
+priv fn pupil_group(name: str) -> bool {
+    name == "pupil_r" || name == "pupil_l"
+}
+
 priv fn side_for_group(name: str) -> f32 {
     if name.ends_with("_r") { 1.0 } else { -1.0 }
 }
@@ -76,8 +104,14 @@ priv fn eye_forward() -> emberclaw.V3 {
     emberclaw.v3(0.713983, -0.170518, 0.679082).unit()
 }
 
+/// Center of the input's baked eyes (before this stage's sinking).
+priv fn baked_center(side: f32) -> emberclaw.V3 {
+    eye_source_center(side).add(eye_forward().mul(BAKED_EYE_SHIFT))
+}
+
+/// Shared center of globe, iris and lid shell after sinking into the orbit.
 priv fn repositioned_center(side: f32) -> emberclaw.V3 {
-    eye_source_center(side).add(eye_forward().mul(0.065))
+    eye_source_center(side).add(eye_forward().mul(eye_depth()))
 }
 
 priv fn common_focus() -> emberclaw.V3 {
@@ -111,28 +145,71 @@ priv fn eye_canonical_rotate(v: emberclaw.V3, side: f32) -> emberclaw.V3 {
 }
 
 priv fn source_eye_point(p: emberclaw.V3, side: f32) -> emberclaw.V3 {
-    let c = repositioned_center(side)
+    let c = baked_center(side)
     let to = curious_focus().sub(c).unit()
     eye_source_center(side).add(eye_rotate_between(p.sub(c), to, eye_source_normal(side)))
 }
 
-priv fn source_eye_normal(n: emberclaw.V3, side: f32) -> emberclaw.V3 {
-    let to = curious_focus().sub(repositioned_center(side)).unit()
-    eye_rotate_between(n, to, eye_source_normal(side)).unit()
+/// Pupil dome boundary (polar angle) along azimuth phi: vertical ellipse.
+pub fn pupil_edge_angle(phi: f32) -> f32 {
+    let c = std.f32.cos(phi) * PUPIL_HALF_H
+    let s = std.f32.sin(phi) * PUPIL_HALF_W
+    PUPIL_HALF_W * PUPIL_HALF_H / std.f32.sqrt(c * c + s * s)
 }
 
-priv fn curious_eye_point(p: emberclaw.V3, side: f32) -> emberclaw.V3 {
+/// Reshape a source-frame (canonical, symmetric about the forward axis) eye
+/// vertex onto the sunk globe. Returns (local position, unit normal) in the
+/// common frame, before the gaze rotation.
+///  * iris: polar angle stretched to a hemisphere on the IRIS_RADIUS sphere.
+///  * pupil globe: its front cap becomes a vertical-oval dome lifted 0.7 mm
+///    over the iris; the remaining dark globe is tucked 6 mm under the iris.
+pub fn eye_shape(q: emberclaw.V3, pupil: bool) -> (emberclaw.V3, emberclaw.V3) {
+    let frame = common_frame()
+    let x = q.dot(frame.1)
+    let y = q.dot(frame.3)
+    let z = q.dot(frame.2)
+    let theta = std.f32.atan2(std.f32.sqrt(x * x + y * y), z)
+    let phi = std.f32.atan2(y, x)
+    let pi = 3.14159265
+    // Pupil mesh is irregular. Vertices inside the snap band around the source
+    // cap (|s-1| <= PUPIL_SNAP) are placed exactly on the oval, so the visible
+    // edge is a clean ellipse; inner vertices scale into it, outer ones are
+    // tucked under the iris.
+    let s = theta / PUPIL_SRC_CAP
+    let theta_new = if !pupil {
+        std.f32.min(theta * (IRIS_CAP / IRIS_SRC_CAP), pi)
+    } else {
+        let edge = pupil_edge_angle(phi)
+        if s <= 1.0 - PUPIL_SNAP {
+            edge * s * (0.97 / (1.0 - PUPIL_SNAP))
+        } else if s <= 1.0 + PUPIL_SNAP {
+            edge
+        } else {
+            let from = (1.0 + PUPIL_SNAP) * PUPIL_SRC_CAP
+            edge + 0.02 + (theta - from) * (pi - edge - 0.02) / (pi - from)
+        }
+    }
+    let offset = if !pupil {
+        0.0
+    } else if s <= 1.0 + PUPIL_SNAP {
+        pupil_lift()
+    } else {
+        0.0 - PUPIL_SINK
+    }
+    let st = std.f32.sin(theta_new)
+    let dir = frame.1.mul(st * std.f32.cos(phi))
+        .add(frame.3.mul(st * std.f32.sin(phi)))
+        .add(frame.2.mul(std.f32.cos(theta_new)))
+    (dir.mul(iris_radius() + offset), dir)
+}
+
+priv fn curious_eye_shape(p: emberclaw.V3, side: f32, pupil: bool) -> (emberclaw.V3, emberclaw.V3) {
     let source = source_eye_point(p, side)
+    let q = eye_canonical_rotate(source.sub(eye_source_center(side)), side)
+    let shaped = eye_shape(q, pupil)
     let aim = gaze_direction(side)
-    repositioned_center(side).add(
-        eye_rotate_between(eye_canonical_rotate(source.sub(eye_source_center(side)), side),
-            eye_forward(), aim))
-}
-
-priv fn curious_eye_normal(n: emberclaw.V3, side: f32) -> emberclaw.V3 {
-    let source = source_eye_normal(n, side)
-    let aim = gaze_direction(side)
-    eye_rotate_between(eye_canonical_rotate(source, side), eye_forward(), aim).unit()
+    (repositioned_center(side).add(eye_rotate_between(shaped.0, eye_forward(), aim)),
+        eye_rotate_between(shaped.1, eye_forward(), aim).unit())
 }
 
 priv fn group_name(data: [u8], start: u64, end: u64) -> str {
@@ -140,13 +217,7 @@ priv fn group_name(data: [u8], start: u64, end: u64) -> str {
     std.text.from_utf8_slice(data[a..end]) ?? ""
 }
 
-priv fn rest_gaze_point(p: emberclaw.V3, side: f32) -> emberclaw.V3 {
-    curious_eye_point(p, side)
-}
 
-priv fn rest_gaze_normal(n: emberclaw.V3, side: f32) -> emberclaw.V3 {
-    curious_eye_normal(n, side)
-}
 
 /// One head-space basis shared by both casquetes. Its origin is the midpoint
 /// of the two repositioned eye centers; its forward is the cranial axis.
@@ -159,14 +230,29 @@ pub fn common_frame() -> (emberclaw.V3, emberclaw.V3, emberclaw.V3, emberclaw.V3
     (center, right, forward, up)
 }
 
+/// Sunk seat depth (metres along the common forward axis from the fitted source
+/// center) and the visible iris/cornea sphere radius.
+pub fn eye_depth() -> f32 { EYE_DEPTH }
+pub fn iris_radius() -> f32 { IRIS_RADIUS }
+pub fn pupil_lift() -> f32 { PUPIL_LIFT }
+
 pub fn eye_center(side: f32) -> emberclaw.V3 {
     repositioned_center(side)
 }
 
 pub fn curious_focus() -> emberclaw.V3 { common_focus() }
 
+/// Centering of the pupil in the visible aperture: the common-focus gaze is
+/// turned about the globe center, outward (away from the nose) by GAZE_OUT and
+/// down by GAZE_DOWN (tangent units), identically for both eyes in the head frame.
+priv const GAZE_OUT: f32 = 0.34
+priv const GAZE_DOWN: f32 = 0.0
+
 pub fn gaze_direction(side: f32) -> emberclaw.V3 {
-    curious_focus().sub(repositioned_center(side)).unit()
+    let base = curious_focus().sub(repositioned_center(side)).unit()
+    let frame = common_frame()
+    let outward = frame.1.mul(0.0 - side)
+    base.add(outward.mul(GAZE_OUT)).sub(frame.3.mul(GAZE_DOWN)).unit()
 }
 
 pub fn open_lower_edge(x: f32, side: f32) -> f32 {
@@ -176,8 +262,15 @@ pub fn open_lower_edge(x: f32, side: f32) -> f32 {
 
 pub fn closed_lower_edge(x: f32, side: f32) -> f32 {
     let _ = side
-    -0.132 + 0.006 * x * x
+    -0.112 + 0.006 * x * x
 }
+
+/// Number of equal blink segments (keys 0..LID_KEYS: open, 1/6, 2/6, half, 4/6,
+/// 5/6, close). Shape-key weights are the hat functions of b.
+pub const LID_KEYS: u64 = 6
+/// Intermediate keys sit on a slightly larger sphere (+8.5 mm) so that the
+/// linear chord between neighbouring keys never dips under the iris sphere.
+priv const LID_MID_BUMP: f32 = 0.0085
 
 /// Front envelope of the fitted globe ellipsoid at a horizontal frame offset.
 pub fn globe_front_depth(x: f32) -> f32 {
@@ -185,40 +278,41 @@ pub fn globe_front_depth(x: f32) -> f32 {
     GLOBE_RZ * std.f32.sqrt(radial)
 }
 
-/// Parametric spherical cap. Horizontal angle continues past both lateral
-/// tangencies, putting the ends behind the orbit instead of leaving side flaps.
-pub fn lid_point(side: f32, x: f32, y: f32, closed: bool) -> emberclaw.V3 {
+/// Lid key at fraction t in [0,1] of the blink (t = k / LID_KEYS for the keys).
+/// Spherical cap about the sunk globe center; the lower edge travels
+/// monotonically from the open edge to the closed edge, the vertex keeps its
+/// horizontal angle (so it moves on a meridian arc, edge stays horizontal).
+pub fn lid_key_point(side: f32, x: f32, y: f32, t: f32) -> emberclaw.V3 {
     let frame = common_frame()
     let c = eye_center(side)
-    let lower = if closed { closed_lower_edge(x, side) } else { open_lower_edge(x, side) }
+    let lower = open_lower_edge(x, side) + (closed_lower_edge(x, side) - open_lower_edge(x, side)) * t
+    let radius = if t <= 0.001 || t >= 0.999 { LID_SPHERE_RADIUS } else { LID_SPHERE_RADIUS + LID_MID_BUMP }
     let top = 0.132 - 0.008 * x * x
     let vertical = lower + (top - lower) * y
     let horizontal = (x / 0.108) * (110.0 * 3.14159265 / 180.0)
     let vertical_angle = std.f32.asin(std.f32.clamp(vertical / LID_SPHERE_RADIUS, -0.999, 0.999))
-    let ring = LID_SPHERE_RADIUS * std.f32.cos(vertical_angle)
+    let ring = radius * std.f32.cos(vertical_angle)
     let lateral = ring * std.f32.sin(horizontal)
     let depth = ring * std.f32.cos(horizontal)
     c.add(frame.1.mul(lateral))
-        .add(frame.3.mul(LID_SPHERE_RADIUS * std.f32.sin(vertical_angle)))
+        .add(frame.3.mul(radius * std.f32.sin(vertical_angle)))
         .add(frame.2.mul(depth))
 }
 
-pub fn lid_normal(side: f32, x: f32, y: f32, closed: bool) -> emberclaw.V3 {
-    let p = lid_point(side, x, y, closed).sub(eye_center(side))
-    p.unit()
+pub fn lid_key_normal(side: f32, x: f32, y: f32, t: f32) -> emberclaw.V3 {
+    lid_key_point(side, x, y, t).sub(eye_center(side)).unit()
 }
 
-/// Interpolated blink vertex projected back onto the spherical lid shell.
-/// Linear OBJ shape-key interpolation otherwise cuts the chord through the
-/// globe at intermediate weights; this is the required evaluator contract.
+/// Blender shape-key evaluation of the blink at b in [0,1]: piecewise-linear
+/// between the keys (weights are hat functions of width 1/LID_KEYS), which is
+/// exactly what additive shape keys with those weights produce.
 pub fn blink_lid_point(side: f32, x: f32, y: f32, blink: f32) -> emberclaw.V3 {
-    let open_p = lid_point(side, x, y, false)
-    let closed_p = lid_point(side, x, y, true)
-    let raw = open_p.add(closed_p.sub(open_p).mul(blink))
-    let delta = raw.sub(eye_center(side))
-    let radius = delta.length()
-    let corrected = delta.mul(LID_SPHERE_RADIUS / std.f32.max(radius, 1.0e-6))
-    eye_center(side).add(corrected)
+    let scaled = std.f32.clamp(blink, 0.0, 1.0) * LID_KEYS.to_f32()
+    let k = std.f32.min(std.f32.floor(scaled), LID_KEYS.to_f32() - 1.0)
+    let f = scaled - k
+    let a = lid_key_point(side, x, y, k / LID_KEYS.to_f32())
+    let b = lid_key_point(side, x, y, (k + 1.0) / LID_KEYS.to_f32())
+    a.add(b.sub(a).mul(f))
 }
 
 pub fn lid_vertex_count() -> u64 { 2u64 * GRID_X * GRID_Y }
@@ -244,7 +338,7 @@ priv fn append_lid_faces(mut out: std.bytes.Bytes, first_v: u64, first_n: u64) {
     }
 }
 
-priv fn convert(source: [u8], blink: f32) -> (Vec<u8>, u64, u64, u64) {
+priv fn convert(source: [u8], blink: f32, lids_only: bool, eval: bool) -> (Vec<u8>, u64, u64, u64) {
     let out = std.bytes.Bytes.with_capacity(source.len)
     let active = ""
     let vertices = 0u64
@@ -256,6 +350,8 @@ priv fn convert(source: [u8], blink: f32) -> (Vec<u8>, u64, u64, u64) {
     let lid_first_v = 0u64
     let lid_first_n = 0u64
     let lid_faces_written = false
+    let eye_normals: Vec<emberclaw.V3> = []
+    let eye_vn = 0u64
     let i = 0u64
     while i < source.len {
         let start = i
@@ -268,6 +364,8 @@ priv fn convert(source: [u8], blink: f32) -> (Vec<u8>, u64, u64, u64) {
             let next = group_name(source, start, cr_end)
             if next != "v5_replaced_head_index_reserve" {
                 active = next
+                eye_normals.clear()
+                eye_vn = 0u64
                 out.push_bytes(line)
             }
         } else if is_record(source, start, cr_end, 103u8, 32u8)
@@ -289,12 +387,14 @@ priv fn convert(source: [u8], blink: f32) -> (Vec<u8>, u64, u64, u64) {
                 let span = 0.108
                 let x = -span + 2.0 * span * (local % GRID_X).to_f32() / (GRID_X - 1u64).to_f32()
                 let y = (local / GRID_X).to_f32() / (GRID_Y - 1u64).to_f32()
-                let p = blink_lid_point(side, x, y, blink)
+                let p = if eval { blink_lid_point(side, x, y, blink) } else { lid_key_point(side, x, y, blink) }
                 out.push_str("v ${p.x} ${p.y} ${p.z}\n")
                 lid_vertices += 1u64
-            } else if ocular_group(active) {
+            } else if ocular_group(active) && !lids_only {
                 let p = triple(source, start + 2u64, cr_end)
-                let q = rest_gaze_point(p, side_for_group(active))
+                let shaped = curious_eye_shape(p, side_for_group(active), pupil_group(active))
+                let q = shaped.0
+                eye_normals.push(shaped.1)
                 out.push_str("v ${q.x} ${q.y} ${q.z}\n")
                 transformed += 1u64
             } else {
@@ -310,14 +410,12 @@ priv fn convert(source: [u8], blink: f32) -> (Vec<u8>, u64, u64, u64) {
                 let span = 0.108
                 let x = -span + 2.0 * span * (local % GRID_X).to_f32() / (GRID_X - 1u64).to_f32()
                 let y = (local / GRID_X).to_f32() / (GRID_Y - 1u64).to_f32()
-                let open_n = lid_normal(side, x, y, false)
-                let closed_n = lid_normal(side, x, y, true)
-                let n = open_n.add(closed_n.sub(open_n).mul(blink)).unit()
+                let n = if eval { blink_lid_point(side, x, y, blink).sub(eye_center(side)).unit() } else { lid_key_normal(side, x, y, blink) }
                 out.push_str("vn ${n.x} ${n.y} ${n.z}\n")
                 lid_normals += 1u64
-            } else if ocular_group(active) {
-                let n = triple(source, start + 3u64, cr_end)
-                let q = rest_gaze_normal(n, side_for_group(active))
+            } else if ocular_group(active) && !lids_only {
+                let q = eye_normals[eye_vn]
+                eye_vn += 1u64
                 out.push_str("vn ${q.x} ${q.y} ${q.z}\n")
             } else {
                 out.push_bytes(line)
@@ -329,9 +427,15 @@ priv fn convert(source: [u8], blink: f32) -> (Vec<u8>, u64, u64, u64) {
     (std.bytes.Bytes.into_vec(move out), transformed, removed_lid_faces, lid_vertices)
 }
 
-pub fn open_obj(source: [u8]) -> (Vec<u8>, u64, u64, u64) { convert(source, 0.0) }
-pub fn half_obj(source: [u8]) -> (Vec<u8>, u64, u64, u64) { convert(source, 0.5) }
-pub fn close_obj(source: [u8]) -> (Vec<u8>, u64, u64, u64) { convert(source, 1.0) }
+pub fn open_obj(source: [u8]) -> (Vec<u8>, u64, u64, u64) { convert(source, 0.0, false, false) }
+pub fn half_obj(source: [u8]) -> (Vec<u8>, u64, u64, u64) { convert(source, 0.5, false, false) }
+pub fn close_obj(source: [u8]) -> (Vec<u8>, u64, u64, u64) { convert(source, 1.0, false, false) }
+
+/// Lids-only key k (0..LID_KEYS) over an already-processed family OBJ: every
+/// non-eyelid vertex, normal, group and face is copied verbatim.
+pub fn lid_key_obj(source: [u8], k: u64) -> (Vec<u8>, u64, u64, u64) {
+    convert(source, k.to_f32() / LID_KEYS.to_f32(), true, false)
+}
 
 pub fn topology_signature(source: [u8]) -> (u64, u64, u64, u64, u64) {
     let verts = 0u64
@@ -416,3 +520,9 @@ pub fn same_non_lid_payload(a: [u8], b: [u8]) -> bool {
     ai == a.len && bi == b.len
 }
 
+
+/// Lids-only OBJ at blink weight b evaluated like the additive shape keys
+/// (piecewise-linear between keys). Review/preview helper.
+pub fn lid_eval_obj(source: [u8], b: f32) -> (Vec<u8>, u64, u64, u64) {
+    convert(source, b, true, true)
+}

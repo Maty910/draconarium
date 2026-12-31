@@ -123,7 +123,7 @@ priv fn claw_contact(source: [u8], side: f32) -> emberclaw.V3 {
             if distance < best_distance { best = p; best_distance = distance }
         }
     }
-    if best_distance < 0.05 { best } else { target }
+    if best_distance < 0.12 { best } else { target }
 }
 
 priv fn boundary_path(source: [u8], wanted: str, vertices: [emberclaw.V3],
@@ -183,7 +183,7 @@ priv fn boundary_path(source: [u8], wanted: str, vertices: [emberclaw.V3],
             }
         }
     }
-    if best_start > 0.05 { return [] }
+    if best_start > 0.12 { return [] }
 
     let parents: Map<u64, u64> = Map.new<u64, u64>()
     let queue: Vec<u64> = []
