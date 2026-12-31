@@ -1,0 +1,40 @@
+/// Dedicated v5 body exporter. This does not alter the shared Emberclaw CLI.
+namespace emberclaw.v5_export
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let cfg = emberclaw.GridConfig { cell: 0.016, margin: 0.08, smooth_passes: 2u64 }
+        let mesh: emberclaw.Mesh = try {
+            emberclaw.v5_body(cfg)?
+        } catch {
+            _ => {
+                std.sys.Stdio.eprintln("v5 body mesh generation failed")
+                return 1u8
+            }
+        }
+        if !emberclaw.mesh_watertight(mesh) || !emberclaw.mesh_connected(mesh) {
+            std.sys.Stdio.eprintln("v5 body is not one closed connected shell")
+            return 1u8
+        }
+        let path = "/tmp/opencode/draco-v5b-body/body.obj"
+        let wrote: bool = try {
+            emberclaw.write_obj(path, mesh)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !wrote {
+            std.sys.Stdio.eprintln("cannot write v5 body OBJ")
+            return 1u8
+        }
+        let msg = "wrote ${path}: ${mesh.positions.len()} vertices, ${mesh.indices.len() / 3u64} triangles\n"
+        let announced: bool = try {
+            std.sys.Stdio.write_out(msg)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !announced { return 1u8 }
+        0u8
+    }
+}
