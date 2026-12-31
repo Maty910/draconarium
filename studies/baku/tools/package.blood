@@ -1,0 +1,6 @@
+Package {
+    name: "draconarium.studies.baku.tools"
+    version: "0.1.0"
+    entry: "draconarium.studies.baku.tools.obj_groups.main"
+    toolchain: "0.0.26"
+}
