@@ -1,0 +1,448 @@
+/// Tail-root seam pass: fuses the front of `tail_0` into the back so body and
+/// tail read as one continuous mass.
+///
+/// Diagnosis (see V5_TAILSEAM.md): `tail_0` is a separate 14-ring tube whose
+/// first ring sits OUTSIDE the torso/thigh surface (lip of 0.03..0.07 m at the
+/// back, wider still after the pelvis pass widens only the tail), so its open
+/// front rim reads as a hard line across the rump. The pass pulls the first
+/// rings of `tail_0` radially toward the outer surface of body + thighs
+/// (measured by exact z-slab ray casts, nothing is guessed): ring 0 is sunk a
+/// hair INSIDE that surface and the weight eases in with a smoothstep, so the
+/// tail leaves the back tangentially. Position-only on tail_0 (+ its normals);
+/// z, faces, UVs, group order and every other group stay byte-identical, and the
+/// rings behind the ramp keep their exact shape and length.
+namespace emberclaw.v5_tailseam
+
+/// Rings of tail_0: 21 rings of 16 vertices (spacing ~0.02 m) + 2 cap poles.
+pub const RING_COUNT: u64 = 21
+pub const RING_SIZE: u64 = 16
+pub const TAIL_VERTS: u64 = 338
+/// Number of rings over which the root blends into the back (ring RAMP_RINGS
+/// and beyond are untouched).
+pub const RAMP_RINGS: u64 = 9
+/// Ring 0 is sunk this far below the reference surface (m); bump relief is
+/// ~0.003, so 0.006 hides the rim completely.
+pub const SINK: f32 = 0.006
+/// Reference slab: only triangles that reach this z-window are kept.
+pub const REF_ZLO: f32 = -0.80
+pub const REF_ZHI: f32 = -0.30
+
+@inline
+priv fn smooth01(t_in: f32) -> f32 {
+    let t = std.num.clamp<f32>(t_in, 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Blend weight of ring `j`: 0 on the rim ring (fully conformed to the back),
+/// 1 from RAMP_RINGS on (untouched tail).
+pub fn ring_weight(j: u64) -> f32 {
+    smooth01(j.to_f32() / RAMP_RINGS.to_f32())
+}
+
+// ------------------------------------------------------------------ ray ----
+
+/// Farthest crossing of the ray (cx,cy)+t(dx,dy), t>0, with the triangle soup
+/// cut by the plane z = `z` (triangles are stored as consecutive vertex triples).
+/// 0 when nothing is hit.
+pub fn outer_radius(tris: Vec<emberclaw.V3>, cx: f32, cy: f32, dx: f32, dy: f32, z: f32) -> f32 {
+    let best = 0.0f32
+    let n = tris.len() / 3u64
+    for t in 0..n {
+        let a = tris[t * 3u64]
+        let b = tris[t * 3u64 + 1u64]
+        let c = tris[t * 3u64 + 2u64]
+        let cnt = 0u64
+        let px = 0.0f32
+        let py = 0.0f32
+        let qx = 0.0f32
+        let qy = 0.0f32
+        for e in 0..3u64 {
+            let u = if e == 0u64 { a } else if e == 1u64 { b } else { c }
+            let w = if e == 0u64 { b } else if e == 1u64 { c } else { a }
+            let du = u.z - z
+            let dw = w.z - z
+            if du * dw < 0.0 {
+                let s = du / (du - dw)
+                let x = u.x + (w.x - u.x) * s
+                let y = u.y + (w.y - u.y) * s
+                if cnt == 0u64 { px = x; py = y } else { qx = x; qy = y }
+                cnt += 1u64
+            }
+        }
+        if cnt == 2u64 {
+            let ex = qx - px
+            let ey = qy - py
+            let denom = dx * ey - dy * ex
+            if std.f32.abs(denom) > 1.0e-12 {
+                let wx = px - cx
+                let wy = py - cy
+                let tt = (wx * ey - wy * ex) / denom
+                let ss = (wx * dy - wy * dx) / denom
+                if tt > 0.0 && ss >= 0.0 && ss <= 1.0 && tt > best { best = tt }
+            }
+        }
+    }
+    best
+}
+
+// ------------------------------------------------------------ tail model ----
+
+/// Rings at the rear end of tail_0 that ease onto tail_1's first ring.
+pub const REAR_RINGS: u64 = 6
+
+/// 1 = ring untouched; 0 = ring fully conformed. Front rings follow the
+/// back-conforming ramp, rear rings the tail_1 weld ramp.
+pub fn ring_blend(j: u64) -> f32 {
+    let d = RING_COUNT - 1u64 - j
+    if j < RAMP_RINGS { ring_weight(j) }
+    else if d < REAR_RINGS { smooth01(d.to_f32() / REAR_RINGS.to_f32()) }
+    else { 1.0 }
+}
+
+priv fn ring_center(tail: Vec<emberclaw.V3>, j: u64) -> (f32, f32) {
+    let cx = 0.0f32
+    let cy = 0.0f32
+    for k in 0..RING_SIZE {
+        let p = tail[j * RING_SIZE + k]
+        cx += p.x
+        cy += p.y
+    }
+    (cx / RING_SIZE.to_f32(), cy / RING_SIZE.to_f32())
+}
+
+/// Inverse-distance (power 2) interpolation of the per-vertex displacement
+/// `field` known at ring-relative positions `sx`,`sy`; exact on a sample.
+priv fn field_at(vx: f32, vy: f32, sx: Vec<f32>, sy: Vec<f32>, field: Vec<emberclaw.V3>) -> emberclaw.V3 {
+    let acc = emberclaw.v3(0.0, 0.0, 0.0)
+    let wsum = 0.0f32
+    for i in 0..sx.len() {
+        let dx = vx - sx[i]
+        let dy = vy - sy[i]
+        let d2 = dx * dx + dy * dy
+        if d2 < 1.0e-10 { return field[i] }
+        let w = 1.0 / (d2 * d2)
+        acc = acc.add(field[i].mul(w))
+        wsum += w
+    }
+    acc.mul(1.0 / wsum)
+}
+
+/// Welded displacement field of the rear rim of tail_0 toward `joint`
+/// (tail_1's first ring): per rim vertex, nearest joint vertex minus the vertex.
+pub fn rear_field(tail: Vec<emberclaw.V3>, joint: Vec<emberclaw.V3>) -> Vec<emberclaw.V3> {
+    let f: Vec<emberclaw.V3> = []
+    let last = RING_COUNT - 1u64
+    for k in 0..RING_SIZE {
+        let p = tail[last * RING_SIZE + k]
+        let best = 1.0e9f32
+        let t = p
+        for q in 0..RING_SIZE {
+            let d = p.sub(joint[q]).length()
+            if d < best { best = d; t = joint[q] }
+        }
+        f.push(t.sub(p))
+    }
+    f
+}
+
+/// New positions for tail_0 (same length/order).
+///  * front rings 0..RAMP_RINGS-1 conform radially to `front` (outer surface of
+///    body + thighs): ring 0 sits SINK below it and eases out with a smoothstep
+///    (z unchanged);
+///  * the last REAR_RINGS rings slide by a smooth field that makes the rim ring
+///    coincide with `joint` = tail_1's first ring (when it has 16 vertices), so
+///    the dorsal wedge between the two tubes is closed; the rear cap pole follows.
+/// Anything that is not the expected 21x16+2 layout is returned unchanged.
+pub fn adjust(tail: Vec<emberclaw.V3>, front: Vec<emberclaw.V3>, joint: Vec<emberclaw.V3>) -> Vec<emberclaw.V3> {
+    let out: Vec<emberclaw.V3> = []
+    for p in tail { out.push(p) }
+    if tail.len() != TAIL_VERTS { return out }
+    for j in 0..RAMP_RINGS {
+        let c = ring_center(tail, j)
+        let w = ring_weight(j)
+        for k in 0..RING_SIZE {
+            let i = j * RING_SIZE + k
+            let p = tail[i]
+            let vx = p.x - c.0
+            let vy = p.y - c.1
+            let rt = std.f32.sqrt(vx * vx + vy * vy)
+            if rt > 1.0e-4 {
+                let dx = vx / rt
+                let dy = vy / rt
+                let ru = outer_radius(front, c.0, c.1, dx, dy, p.z)
+                if ru > 0.0 {
+                    let rref = emberclaw.maxf(ru - SINK, 0.6 * rt)
+                    let rn = emberclaw.minf(rt, emberclaw.lerpf(rref, rt, w))
+                    out[i] = emberclaw.v3(c.0 + dx * rn, c.1 + dy * rn, p.z)
+                }
+            }
+        }
+    }
+    if joint.len() >= RING_SIZE {
+        let last = RING_COUNT - 1u64
+        let field = rear_field(tail, joint)
+        let lc = ring_center(tail, last)
+        let sx: Vec<f32> = []
+        let sy: Vec<f32> = []
+        for k in 0..RING_SIZE {
+            sx.push(tail[last * RING_SIZE + k].x - lc.0)
+            sy.push(tail[last * RING_SIZE + k].y - lc.1)
+        }
+        for d in 0..REAR_RINGS {
+            let j = last - d
+            let cj = ring_center(tail, j)
+            let a = 1.0 - ring_blend(j)
+            for k in 0..RING_SIZE {
+                let i = j * RING_SIZE + k
+                let p = tail[i]
+                let delta = field_at(p.x - cj.0, p.y - cj.1, sx, sy, field).mul(a)
+                out[i] = p.add(delta)
+            }
+        }
+        // rear cap pole = centroid of the (now welded) rim ring
+        let m = emberclaw.v3(0.0, 0.0, 0.0)
+        for k in 0..RING_SIZE { m = m.add(out[last * RING_SIZE + k]) }
+        out[RING_COUNT * RING_SIZE + 1u64] = m.mul(1.0 / RING_SIZE.to_f32())
+    }
+    out
+}
+
+/// Smooth normals for the rings touched by `adjust`: area-weighted tube-face
+/// normals of the displaced mesh, eased back to the original normal with the
+/// ring blend. The welded rim takes tail_1's own first-ring normals (nearest
+/// vertex) so shading is continuous across the joint. `faces` = local vertex
+/// triples (0-based).
+pub fn adjust_normals(old: Vec<emberclaw.V3>, pos: Vec<emberclaw.V3>, faces: Vec<u64>, joint: Vec<emberclaw.V3>, joint_n: Vec<emberclaw.V3>) -> Vec<emberclaw.V3> {
+    let out: Vec<emberclaw.V3> = []
+    for n in old { out.push(n) }
+    if pos.len() != TAIL_VERTS || old.len() != TAIL_VERTS { return out }
+    let acc: Vec<emberclaw.V3> = []
+    for _i in 0..TAIL_VERTS { acc.push(emberclaw.v3(0.0, 0.0, 0.0)) }
+    let nf = faces.len() / 3u64
+    for f in 0..nf {
+        let a = faces[f * 3u64]
+        let b = faces[f * 3u64 + 1u64]
+        let c = faces[f * 3u64 + 2u64]
+        if a < RING_COUNT * RING_SIZE && b < RING_COUNT * RING_SIZE && c < RING_COUNT * RING_SIZE {
+            let n = pos[b].sub(pos[a]).cross(pos[c].sub(pos[a]))
+            acc[a] = acc[a].add(n)
+            acc[b] = acc[b].add(n)
+            acc[c] = acc[c].add(n)
+        }
+    }
+    for j in 0..RING_COUNT {
+        let w = ring_blend(j)
+        if w < 1.0 {
+            for k in 0..RING_SIZE {
+                let i = j * RING_SIZE + k
+                let geo = acc[i].unit()
+                let o = old[i]
+                let g = if geo.dot(o) < 0.0 { geo.mul(-1.0) } else { geo }
+                out[i] = o.mul(w).add(g.mul(1.0 - w)).unit()
+            }
+        }
+    }
+    if joint.len() >= RING_SIZE && joint_n.len() >= RING_SIZE {
+        let last = RING_COUNT - 1u64
+        for k in 0..RING_SIZE {
+            let i = last * RING_SIZE + k
+            let best = 1.0e9f32
+            let nn = old[i]
+            for q in 0..RING_SIZE {
+                let d = pos[i].sub(joint[q]).length()
+                if d < best { best = d; nn = joint_n[q] }
+            }
+            out[i] = nn.unit()
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- parsing ----
+
+priv fn skip_ws(data: [u8], i_in: u64, end: u64) -> u64 {
+    let i = i_in
+    while i < end && (data[i] == 32u8 || data[i] == 9u8) { i += 1 }
+    i
+}
+
+priv fn token_end(data: [u8], i_in: u64, end: u64) -> u64 {
+    let i = i_in
+    while i < end && data[i] != 32u8 && data[i] != 9u8 { i += 1 }
+    i
+}
+
+priv fn number(data: [u8], start: u64, end: u64) -> f32 {
+    let parsed = std.num.parse_f64(std.text.from_utf8_slice(data[start..end]) ?? "0") ?? 0.0
+    parsed.to_f32()
+}
+
+priv fn triple(data: [u8], start: u64, end: u64) -> emberclaw.V3 {
+    let a = skip_ws(data, start, end)
+    let b = token_end(data, a, end)
+    let c = skip_ws(data, b, end)
+    let d = token_end(data, c, end)
+    let e = skip_ws(data, d, end)
+    let f = token_end(data, e, end)
+    emberclaw.v3(number(data, a, b), number(data, c, d), number(data, e, f))
+}
+
+priv fn line_name(data: [u8], start: u64, end: u64, prefix_len: u64) -> str {
+    let a = skip_ws(data, start + prefix_len, end)
+    std.text.from_utf8_slice(data[a..end]) ?? ""
+}
+
+/// Leading decimal integer of the token starting at `i` (stops at '/' or space).
+priv fn index_at(data: [u8], i_in: u64, end: u64) -> u64 {
+    let i = i_in
+    let v = 0u64
+    while i < end && data[i] >= 48u8 && data[i] <= 57u8 {
+        v = v * 10u64 + (data[i] - 48u8).to_u64()
+        i += 1
+    }
+    v
+}
+
+pub struct Scan {
+    pub tail_pos: Vec<emberclaw.V3>
+    pub tail_nrm: Vec<emberclaw.V3>
+    pub tail_faces: Vec<u64>
+    pub ref_tris: Vec<emberclaw.V3>
+}
+
+priv fn in_names(name: str, names: Vec<str>) -> bool {
+    for n in names { if n == name { return true } }
+    false
+}
+
+/// One pass over an OBJ: collects the reference triangles of the groups in
+/// `ref_names` that reach the slab z in [zlo, zhi], and (when `tail_name` is not
+/// empty) the positions/normals/local faces of that group.
+pub fn scan(source: [u8], tail_name: str, ref_names: Vec<str>, zlo: f32, zhi: f32) -> Scan {
+    let result = Scan { tail_pos: [], tail_nrm: [], tail_faces: [], ref_tris: [] }
+    let verts: Vec<emberclaw.V3> = []
+    let active: str = ""
+    let tail_first = 0u64
+    let i = 0u64
+    while i < source.len {
+        let start = i
+        while i < source.len && source[i] != 10u8 { i += 1 }
+        let end = i
+        if i < source.len { i += 1 }
+        let cr_end = if end > start && source[end - 1u64] == 13u8 { end - 1u64 } else { end }
+        let len = cr_end - start
+        if len >= 2u64 && source[start] == 111u8 && source[start + 1u64] == 32u8 {
+            active = line_name(source, start, cr_end, 2u64)
+            if tail_name != "" && active == tail_name { tail_first = verts.len() }
+        } else if len >= 2u64 && source[start] == 118u8 && source[start + 1u64] == 32u8 {
+            let p = triple(source, start + 2u64, cr_end)
+            verts.push(p)
+            if tail_name != "" && active == tail_name { result.tail_pos.push(p) }
+        } else if len >= 3u64 && source[start] == 118u8 && source[start + 1u64] == 110u8
+            && source[start + 2u64] == 32u8 {
+            if tail_name != "" && active == tail_name {
+                result.tail_nrm.push(triple(source, start + 3u64, cr_end))
+            }
+        } else if len >= 2u64 && source[start] == 102u8 && source[start + 1u64] == 32u8 {
+            let is_tail = tail_name != "" && active == tail_name
+            let is_ref = in_names(active, ref_names)
+            if is_tail || is_ref {
+                let k = skip_ws(source, start + 2u64, cr_end)
+                let idx: Vec<u64> = []
+                while k < cr_end && idx.len() < 3u64 {
+                    let a = index_at(source, k, cr_end)
+                    idx.push(a)
+                    k = skip_ws(source, token_end(source, k, cr_end), cr_end)
+                }
+                if idx.len() == 3u64 && idx[0] > 0u64 && idx[1] > 0u64 && idx[2] > 0u64 {
+                    if is_tail {
+                        for q in 0..3u64 { result.tail_faces.push(idx[q] - 1u64 - tail_first) }
+                    }
+                    if is_ref && idx[0] <= verts.len() && idx[1] <= verts.len() && idx[2] <= verts.len() {
+                        let a = verts[idx[0] - 1u64]
+                        let b = verts[idx[1] - 1u64]
+                        let c = verts[idx[2] - 1u64]
+                        let lo = emberclaw.minf(a.z, emberclaw.minf(b.z, c.z))
+                        let hi = emberclaw.maxf(a.z, emberclaw.maxf(b.z, c.z))
+                        if hi >= zlo && lo <= zhi {
+                            result.ref_tris.push(a)
+                            result.ref_tris.push(b)
+                            result.ref_tris.push(c)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    result
+}
+
+/// Rewrites `tail_name`'s `v` and `vn` lines with `pos`/`nrm`; every other byte is copied.
+pub fn rewrite(source: [u8], tail_name: str, pos: Vec<emberclaw.V3>, nrm: Vec<emberclaw.V3>) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(source.len)
+    let active: str = ""
+    let vi = 0u64
+    let ni = 0u64
+    let i = 0u64
+    while i < source.len {
+        let start = i
+        while i < source.len && source[i] != 10u8 { i += 1 }
+        let end = i
+        let had_nl = i < source.len
+        if had_nl { i += 1 }
+        let cr_end = if end > start && source[end - 1u64] == 13u8 { end - 1u64 } else { end }
+        let len = cr_end - start
+        let handled = false
+        if len >= 2u64 && source[start] == 111u8 && source[start + 1u64] == 32u8 {
+            active = line_name(source, start, cr_end, 2u64)
+            vi = 0u64
+            ni = 0u64
+        } else if active == tail_name && len >= 2u64 && source[start] == 118u8 && source[start + 1u64] == 32u8 {
+            if vi < pos.len() {
+                out.push_str("v ${pos[vi].x} ${pos[vi].y} ${pos[vi].z}")
+                if had_nl { out.push_byte(10u8) }
+                handled = true
+            }
+            vi += 1u64
+        } else if active == tail_name && len >= 3u64 && source[start] == 118u8 && source[start + 1u64] == 110u8
+            && source[start + 2u64] == 32u8 {
+            if ni < nrm.len() {
+                out.push_str("vn ${nrm[ni].x} ${nrm[ni].y} ${nrm[ni].z}")
+                if had_nl { out.push_byte(10u8) }
+                handled = true
+            }
+            ni += 1u64
+        }
+        if !handled {
+            out.push_bytes(source[start..end])
+            if had_nl { out.push_byte(10u8) }
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Reference triangles = body shell of `body_obj` + thighs of `parts`.
+pub fn reference(body_obj: [u8], parts: [u8]) -> Vec<emberclaw.V3> {
+    let b = scan(body_obj, "", ["body"], REF_ZLO, REF_ZHI)
+    let t = scan(parts, "", ["leg_r", "leg_l", "thigh_scutes"], REF_ZLO, REF_ZHI)
+    let all: Vec<emberclaw.V3> = []
+    for p in b.ref_tris { all.push(p) }
+    for p in t.ref_tris { all.push(p) }
+    all
+}
+
+/// Full pass on a finished parts OBJ.
+pub fn adapt_obj(body_obj: [u8], parts: [u8]) -> Vec<u8> {
+    let tris = reference(body_obj, parts)
+    let sc = scan(parts, "tail_0", [], REF_ZLO, REF_ZHI)
+    let t1 = scan(parts, "tail_1", [], REF_ZLO, REF_ZHI)
+    let joint: Vec<emberclaw.V3> = []
+    let joint_n: Vec<emberclaw.V3> = []
+    for k in 0..RING_SIZE {
+        if k < t1.tail_pos.len() { joint.push(t1.tail_pos[k]) }
+        if k < t1.tail_nrm.len() { joint_n.push(t1.tail_nrm[k]) }
+    }
+    let pos = adjust(sc.tail_pos, tris, joint)
+    let nrm = adjust_normals(sc.tail_nrm, pos, sc.tail_faces, joint, joint_n)
+    rewrite(parts, "tail_0", pos, nrm)
+}
