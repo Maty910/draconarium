@@ -1,0 +1,72 @@
+/// Public entry points of the Emberclaw Baku study.
+///
+/// Example:
+///   let cfg = GridConfig { cell: 0.024 }
+///   let rest = emberclaw.build_rest(cfg)?
+///   let pair = emberclaw.sample_pair(cfg, inspired_pose(0.03))?
+///   let obj = emberclaw.to_obj(pair.rest)
+///
+/// All coordinates are metres, +Y up, +Z toward the head; both wrists sit at
+/// WRIST_R / WRIST_L from the approved Passant `wing_pts`.
+namespace emberclaw
+
+pub struct MeshPair {
+    pub rest: Mesh
+    pub inspired: Mesh
+    /// Pose applied to produce `inspired` from `rest`.
+    pub pose: Pose
+}
+
+/// Rest-pose shell: one closed, indexed, outward-wound mesh containing torso,
+/// neck, shoulders and both arms (no head, membranes, tail or hind legs).
+pub fn build_rest(config: GridConfig) -> Mesh fails { MeshError } {
+    mesh_field(emberclaw_field(), config)?
+}
+
+/// Rest shell with a pose applied (e.g. `inspired_pose(weight)` or a custom
+/// `Pose { weight, breath, chest }`).
+pub fn build_posed(config: GridConfig, pose: Pose) -> Mesh fails { MeshError } {
+    let rest = build_rest(config)?
+    apply_pose(rest, pose)
+}
+
+/// Convenience: rest at `weight = 0` and full inspiration at `weight`.
+pub fn build_inspired(config: GridConfig, weight: f32) -> Mesh fails { MeshError } {
+    build_posed(config, inspired_pose(weight))?
+}
+
+/// One field evaluation, two meshes with coherent topology: rest and posed.
+pub fn sample_pair(config: GridConfig, pose: Pose) -> MeshPair fails { MeshError } {
+    let rest = build_rest(config)?
+    let inspired = apply_pose(rest, pose)
+    MeshPair { rest, inspired, pose }
+}
+
+/// Landmark summary for integrators: exact rest wrist anchors plus the posed
+/// head pivot (where the neck top lands under `pose`).
+pub struct Landmarks {
+    pub wrist_r: V3
+    pub wrist_l: V3
+    pub shoulder_r: V3
+    pub shoulder_l: V3
+    pub elbow_r: V3
+    pub elbow_l: V3
+    pub head_pivot_rest: V3
+    pub head_pivot_posed: V3
+    /// Right alar digit-0 breathing target; carpal fade is evaluated by anatomy.
+    pub wing_r_breath: V3
+}
+
+pub fn landmarks(pose: Pose) -> Landmarks {
+    Landmarks {
+        wrist_r: WRIST_R
+        wrist_l: WRIST_L
+        shoulder_r: wing_pts(1.0).shoulder
+        shoulder_l: wing_pts(-1.0).shoulder
+        elbow_r: wing_pts(1.0).elbow
+        elbow_l: wing_pts(-1.0).elbow
+        head_pivot_rest: HEAD_PIVOT
+        head_pivot_posed: pose_head_pivot(pose)
+        wing_r_breath: wing_breath_point(wing_pts(1.0).fingers[0], 1.0, pose.breath)
+    }
+}
