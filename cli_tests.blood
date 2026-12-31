@@ -1,0 +1,515 @@
+namespace draconarium.cli_tests
+
+test "traits formats abc as a single-line summary" {
+    assert draconarium.cli.format_traits("abc")
+        == "abc  lineage 1  pose Dormant(3)  head Crested(2)  wings Feathered(1)  tail Club(1)  dorsum Sail(2)  integument Serpentine(2)  skin Frost(4)  tincture Copper(7)"
+}
+
+test "traits formats emberclaw as a single-line summary" {
+    assert draconarium.cli.format_traits("emberclaw")
+        == "emberclaw  lineage 1  pose Passant(4)  head Horned(0)  wings Bat(0)  tail Spade(0)  dorsum Smooth(0)  integument Pebbled(1)  skin Scaled(0)  tincture Copper(7)"
+}
+
+test "trait_doc exposes every axis and encodes valid JSON" {
+    let doc: draconarium.cli.TraitDoc = draconarium.cli.trait_doc("emberclaw")
+    assert doc.name == "emberclaw"
+    assert doc.lineage == 1
+    assert doc.pose.name == "Passant" && doc.pose.index == 4
+    assert doc.head.name == "Horned" && doc.head.index == 0
+    assert doc.wings.name == "Bat" && doc.wings.index == 0
+    assert doc.tail.name == "Spade" && doc.tail.index == 0
+    assert doc.dorsum.name == "Smooth" && doc.dorsum.index == 0
+    assert doc.integument.name == "Pebbled" && doc.integument.index == 1
+    assert doc.skin.name == "Scaled" && doc.skin.index == 0
+    assert doc.tincture.name == "Copper" && doc.tincture.index == 7
+
+    let encoded: str = std.json.encode(doc)
+    assert !encoded.contains("\n")
+    let decoded: draconarium.cli.TraitDoc = std.json.decode<draconarium.cli.TraitDoc>(encoded)?
+    assert decoded.name == doc.name
+    assert decoded.lineage == doc.lineage
+    assert decoded.pose == doc.pose
+    assert decoded.head == doc.head
+    assert decoded.wings == doc.wings
+    assert decoded.tail == doc.tail
+    assert decoded.dorsum == doc.dorsum
+    assert decoded.integument == doc.integument
+    assert decoded.skin == doc.skin
+    assert decoded.tincture == doc.tincture
+}
+
+test "trait JSON stays valid for quotes, backslashes, controls and unicode" {
+    let hostile: str = "quo\"te\\back\nline\té"
+    let doc: draconarium.cli.TraitDoc = draconarium.cli.trait_doc(hostile)
+    let encoded: str = std.json.encode(doc)
+    assert !encoded.contains("\n")
+    let decoded: draconarium.cli.TraitDoc = std.json.decode<draconarium.cli.TraitDoc>(encoded)?
+    assert decoded.name == hostile
+    assert decoded.lineage == doc.lineage
+    assert decoded.pose == doc.pose
+    assert decoded.head == doc.head
+    assert decoded.wings == doc.wings
+    assert decoded.tail == doc.tail
+    assert decoded.dorsum == doc.dorsum
+    assert decoded.integument == doc.integument
+    assert decoded.skin == doc.skin
+    assert decoded.tincture == doc.tincture
+}
+
+test "film_args emits --set flags in axis order" {
+    assert draconarium.cli.film_args("emberclaw")
+        == "--set pose=4 --set head=0 --set wings=0 --set tail=0 --set dorsum=0 --set integument=1 --set skin=0 --set tincture=7"
+    assert draconarium.cli.film_args("abc")
+        == "--set pose=3 --set head=2 --set wings=1 --set tail=1 --set dorsum=2 --set integument=2 --set skin=4 --set tincture=7"
+}
+
+test "bestiary includes required names, every pose and all 40 axis values" {
+    let docs: Vec<draconarium.cli.TraitDoc> = draconarium.cli.bestiary_docs()
+    assert docs.len() == 16
+
+    let required: [str; 7] = [
+        "draconarium",
+        "emberclaw",
+        "firewyrm",
+        "hemogram",
+        "bloodshot",
+        "blood",
+        "opencode",
+    ]
+    for required_name in required {
+        let found: bool = false
+        for doc in docs {
+            if doc.name == required_name {
+                found = true
+            }
+        }
+        assert found
+    }
+
+    let seen: u64 = 0
+    let poses: u64 = 0
+    let previous_pose: u64 = 0
+    let first: bool = true
+    for doc in docs {
+        if !first {
+            assert doc.pose.index >= previous_pose
+        }
+        first = false
+        previous_pose = doc.pose.index
+
+        poses |= 1u64 << doc.pose.index
+        seen |= 1u64 << doc.pose.index
+        seen |= 1u64 << (5u64 + doc.head.index)
+        seen |= 1u64 << (9u64 + doc.wings.index)
+        seen |= 1u64 << (13u64 + doc.tail.index)
+        seen |= 1u64 << (18u64 + doc.dorsum.index)
+        seen |= 1u64 << (22u64 + doc.integument.index)
+        seen |= 1u64 << (26u64 + doc.skin.index)
+        seen |= 1u64 << (32u64 + doc.tincture.index)
+    }
+    assert poses == 31u64
+    assert seen == (1u64 << 40u64) - 1u64
+}
+
+test "bestiary table and JSON are consistent" {
+    let table: str = draconarium.cli.format_bestiary()
+    let lines: Vec<str> = table.lines()
+    assert lines.len() == 17
+    let header: str = lines[0]
+    assert header.starts_with("name")
+    assert header.contains("pose")
+    assert header.contains("integument")
+    assert header.contains("tincture")
+    assert table.contains("draconarium")
+    assert table.contains("emberclaw")
+    assert table.contains("Passant(4)")
+
+    let encoded: str = std.json.encode(draconarium.cli.bestiary_docs())
+    let decoded: Vec<draconarium.cli.TraitDoc> = std.json.decode<Vec<draconarium.cli.TraitDoc>>(encoded)?
+    assert decoded.len() == 16
+    assert decoded[0].name == draconarium.cli.bestiary_docs()[0].name
+    let last: draconarium.cli.TraitDoc = decoded[15]
+    assert last.pose.index == 4
+}
+
+test "parse_args accepts flags before, between and after tokens" {
+    let a: draconarium.cli.Request = draconarium.cli.parse_args(["traits", "emberclaw"])
+    assert a.cmd == draconarium.cli.Command.Traits
+    assert !a.json && a.name == "emberclaw"
+
+    let b: draconarium.cli.Request = draconarium.cli.parse_args(["--json", "traits", "emberclaw"])
+    assert b.cmd == draconarium.cli.Command.Traits
+    assert b.json && b.name == "emberclaw"
+
+    let c: draconarium.cli.Request = draconarium.cli.parse_args(["traits", "--json", "emberclaw"])
+    assert c.cmd == draconarium.cli.Command.Traits
+    assert c.json && c.name == "emberclaw"
+
+    let d: draconarium.cli.Request = draconarium.cli.parse_args(["traits", "emberclaw", "--json"])
+    assert d.cmd == draconarium.cli.Command.Traits
+    assert d.json && d.name == "emberclaw"
+
+    let e: draconarium.cli.Request = draconarium.cli.parse_args(["film-args", "abc"])
+    assert e.cmd == draconarium.cli.Command.FilmArgs
+    assert !e.json && e.name == "abc"
+
+    let f: draconarium.cli.Request = draconarium.cli.parse_args(["bestiary", "--json"])
+    assert f.cmd == draconarium.cli.Command.Bestiary
+    assert f.json
+
+    let h: draconarium.cli.Request = draconarium.cli.parse_args(["traits", "--help"])
+    assert h.cmd == draconarium.cli.Command.Help
+    let h2: draconarium.cli.Request = draconarium.cli.parse_args(["-h"])
+    assert h2.cmd == draconarium.cli.Command.Help
+
+    let dashed: draconarium.cli.Request = draconarium.cli.parse_args(["traits", "--", "--json"])
+    assert dashed.cmd == draconarium.cli.Command.Traits
+    assert !dashed.json && dashed.name == "--json"
+}
+
+test "parse_args classifies usage errors" {
+    let empty: Vec<str> = Vec.new<str>()
+    let none: draconarium.cli.Request = draconarium.cli.parse_args(empty.view_of())
+    assert none.cmd == draconarium.cli.Command.BadUsage
+    assert none.detail.contains("missing command")
+
+    let unknown: draconarium.cli.Request = draconarium.cli.parse_args(["nope"])
+    assert unknown.cmd == draconarium.cli.Command.Unknown
+    assert unknown.detail == "nope"
+
+    let missing: draconarium.cli.Request = draconarium.cli.parse_args(["traits"])
+    assert missing.cmd == draconarium.cli.Command.BadUsage
+    assert missing.detail.contains("<name>")
+
+    let extra: draconarium.cli.Request = draconarium.cli.parse_args(["traits", "a", "b"])
+    assert extra.cmd == draconarium.cli.Command.BadUsage
+
+    let bestiary_extra: draconarium.cli.Request = draconarium.cli.parse_args(["bestiary", "x"])
+    assert bestiary_extra.cmd == draconarium.cli.Command.BadUsage
+
+    let bad_flag: draconarium.cli.Request = draconarium.cli.parse_args(["traits", "abc", "--wat"])
+    assert bad_flag.cmd == draconarium.cli.Command.BadUsage
+    assert bad_flag.detail.contains("--wat")
+
+    assert draconarium.cli.exit_code(draconarium.cli.Command.Help) == 0u8
+    assert draconarium.cli.exit_code(draconarium.cli.Command.Traits) == 0u8
+    assert draconarium.cli.exit_code(draconarium.cli.Command.FilmArgs) == 0u8
+    assert draconarium.cli.exit_code(draconarium.cli.Command.Bestiary) == 0u8
+    assert draconarium.cli.exit_code(draconarium.cli.Command.FamiliarAtlas) == 0u8
+    assert draconarium.cli.exit_code(draconarium.cli.Command.Sprite) == 0u8
+    assert draconarium.cli.exit_code(draconarium.cli.Command.BadUsage) == 2u8
+    assert draconarium.cli.exit_code(draconarium.cli.Command.Unknown) == 2u8
+}
+
+priv fn capture_cli(args: [str]) -> (u8, str, str)
+    needs { std.sys.Stdio.CaptureControl, std.sys.Stdio, std.sys.Fs } {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    let rc: u8 = draconarium.cli.run(args)
+    (rc, std.sys.Stdio.Capture.stdout_text() ?? "", std.sys.Stdio.Capture.stderr_text() ?? "")
+}
+
+test "run emits output and exit codes for every command path" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs } {
+        let (rc_help, out_help, err_help) = capture_cli(["--help"])
+        assert rc_help == 0u8 && err_help.len() == 0
+        assert out_help.contains("usage: draconarium")
+        assert out_help.contains("traits <name>")
+
+        let empty: Vec<str> = Vec.new<str>()
+        let (rc_none, out_none, err_none) = capture_cli(empty.view_of())
+        assert rc_none == 2u8 && out_none.len() == 0
+        assert err_none.contains("usage: draconarium")
+
+        let (rc_unknown, out_unknown, err_unknown) = capture_cli(["bogus"])
+        assert rc_unknown == 2u8 && out_unknown.len() == 0
+        assert err_unknown.contains("unknown command 'bogus'")
+        assert err_unknown.contains("usage: draconarium")
+
+        let (rc_bad, out_bad, err_bad) = capture_cli(["traits"])
+        assert rc_bad == 2u8 && out_bad.len() == 0
+        assert err_bad.contains("traits requires exactly one <name>")
+
+        let (rc_traits, out_traits, err_traits) = capture_cli(["traits", "emberclaw"])
+        assert rc_traits == 0u8 && err_traits.len() == 0
+        assert out_traits.ends_with("\n")
+        assert out_traits.trim() == draconarium.cli.format_traits("emberclaw")
+
+        let (rc_json, out_json, err_json) = capture_cli(["traits", "abc", "--json"])
+        assert rc_json == 0u8 && err_json.len() == 0
+        let decoded: draconarium.cli.TraitDoc = std.json.decode<draconarium.cli.TraitDoc>(out_json)?
+        assert decoded.name == "abc"
+        assert decoded.pose.name == "Dormant" && decoded.pose.index == 3
+        assert decoded.tincture.name == "Copper" && decoded.tincture.index == 7
+
+        let (rc_film, out_film, err_film) = capture_cli(["film-args", "emberclaw"])
+        assert rc_film == 0u8 && err_film.len() == 0
+        assert out_film.ends_with("\n")
+        assert out_film.trim() == draconarium.cli.film_args("emberclaw")
+
+        let (rc_bestiary, out_bestiary, err_bestiary) = capture_cli(["bestiary"])
+        assert rc_bestiary == 0u8 && err_bestiary.len() == 0
+        assert out_bestiary.ends_with("\n")
+        assert out_bestiary.trim() == draconarium.cli.format_bestiary()
+
+        let (rc_bestiary_json, out_bestiary_json, err_bestiary_json) = capture_cli(["--json", "bestiary"])
+        assert rc_bestiary_json == 0u8 && err_bestiary_json.len() == 0
+        let bestiary_back: Vec<draconarium.cli.TraitDoc> =
+            std.json.decode<Vec<draconarium.cli.TraitDoc>>(out_bestiary_json)?
+        assert bestiary_back.len() == 16
+    }
+}
+
+test "parse_args accepts familiar-atlas options and defaults" {
+    let a: draconarium.cli.Request = draconarium.cli.parse_args(["familiar-atlas"])
+    assert a.cmd == draconarium.cli.Command.FamiliarAtlas
+    assert !a.json && !a.raw
+    assert a.out_path == "familiar/sprites.json"
+    assert a.renders_dir == "renders/hito-2b"
+    assert a.cols == 36 && a.rows == 11
+
+    let b: draconarium.cli.Request = draconarium.cli.parse_args([
+        "--json",
+        "familiar-atlas",
+        "--out",
+        "x.json",
+        "--renders",
+        "renders/hito-2c",
+        "--cols",
+        "20",
+        "--rows",
+        "7",
+    ])
+    assert b.cmd == draconarium.cli.Command.FamiliarAtlas
+    assert b.json && !b.raw
+    assert b.out_path == "x.json"
+    assert b.renders_dir == "renders/hito-2c"
+    assert b.cols == 20 && b.rows == 7
+}
+
+test "parse_args accepts sprite options and validates values" {
+    let s: draconarium.cli.Request =
+        draconarium.cli.parse_args(["--in", "pose.png", "sprite", "--cols", "12", "--raw"])
+    assert s.cmd == draconarium.cli.Command.Sprite
+    assert s.raw && !s.json
+    assert s.in_path == "pose.png"
+    assert s.cols == 12 && s.rows == 11
+
+    let no_in: draconarium.cli.Request = draconarium.cli.parse_args(["sprite"])
+    assert no_in.cmd == draconarium.cli.Command.BadUsage
+    assert no_in.detail.contains("--in")
+
+    let bad_cols: draconarium.cli.Request =
+        draconarium.cli.parse_args(["familiar-atlas", "--cols", "0"])
+    assert bad_cols.cmd == draconarium.cli.Command.BadUsage
+    assert bad_cols.detail.contains("--cols")
+
+    let bad_rows: draconarium.cli.Request =
+        draconarium.cli.parse_args(["sprite", "--in", "a.png", "--rows", "501"])
+    assert bad_rows.cmd == draconarium.cli.Command.BadUsage
+    assert bad_rows.detail.contains("--rows")
+
+    let bad_num: draconarium.cli.Request =
+        draconarium.cli.parse_args(["sprite", "--in", "a.png", "--cols", "abc"])
+    assert bad_num.cmd == draconarium.cli.Command.BadUsage
+    assert bad_num.detail.contains("--cols")
+
+    let missing_val: draconarium.cli.Request =
+        draconarium.cli.parse_args(["familiar-atlas", "--out"])
+    assert missing_val.cmd == draconarium.cli.Command.BadUsage
+    assert missing_val.detail.contains("requires a value")
+
+    let extra: draconarium.cli.Request = draconarium.cli.parse_args(["familiar-atlas", "now"])
+    assert extra.cmd == draconarium.cli.Command.BadUsage
+
+    let sprite_extra: draconarium.cli.Request =
+        draconarium.cli.parse_args(["sprite", "--in", "a.png", "now"])
+    assert sprite_extra.cmd == draconarium.cli.Command.BadUsage
+
+    let disallowed_cols: draconarium.cli.Request =
+        draconarium.cli.parse_args(["traits", "abc", "--cols", "2"])
+    assert disallowed_cols.cmd == draconarium.cli.Command.BadUsage
+    assert disallowed_cols.detail.contains("--cols")
+
+    let disallowed_raw: draconarium.cli.Request =
+        draconarium.cli.parse_args(["bestiary", "--raw"])
+    assert disallowed_raw.cmd == draconarium.cli.Command.BadUsage
+    assert disallowed_raw.detail.contains("--raw")
+
+    let atlas_in: draconarium.cli.Request =
+        draconarium.cli.parse_args(["familiar-atlas", "--in", "x.png"])
+    assert atlas_in.cmd == draconarium.cli.Command.BadUsage
+    assert atlas_in.detail.contains("--in")
+
+    let atlas_raw: draconarium.cli.Request =
+        draconarium.cli.parse_args(["familiar-atlas", "--raw"])
+    assert atlas_raw.cmd == draconarium.cli.Command.BadUsage
+    assert atlas_raw.detail.contains("--raw")
+
+    let sprite_out: draconarium.cli.Request =
+        draconarium.cli.parse_args(["sprite", "--in", "x.png", "--out", "y"])
+    assert sprite_out.cmd == draconarium.cli.Command.BadUsage
+    assert sprite_out.detail.contains("--out")
+
+    let sprite_renders: draconarium.cli.Request =
+        draconarium.cli.parse_args(["sprite", "--in", "x.png", "--renders", "r"])
+    assert sprite_renders.cmd == draconarium.cli.Command.BadUsage
+    assert sprite_renders.detail.contains("--renders")
+}
+
+const ESC: str = "\u{1b}"
+
+// 4x4 opaque warm RGBA PNG (color type 6, filter 0), built with zlib deflate.
+const TINY_PNG: [u8; 75] = [
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 4, 0, 0, 0, 4,
+    8, 6, 0, 0, 0, 169, 241, 158, 126, 0, 0, 0, 18, 73, 68, 65, 84, 120, 156, 99, 184,
+    147, 103, 243, 31, 25, 51, 144, 46, 0, 0, 89, 119, 40, 81, 72, 199, 11, 175, 0, 0,
+    0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+]
+
+const POSE_FILES: [str; 5] = [
+    "pose-passant.png",
+    "pose-rampant.png",
+    "pose-volant.png",
+    "pose-sejant.png",
+    "pose-dormant.png",
+]
+
+priv fn tiny_png() -> Vec<u8> {
+    let v: Vec<u8> = Vec.new<u8>()
+    for b in TINY_PNG {
+        v.push(b)
+    }
+    v
+}
+
+priv fn seed_renders(with_override: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("renders/hito-2b")?
+    for f in POSE_FILES {
+        std.sys.Fs.write(std.path.join("renders/hito-2b", f), tiny_png())?
+    }
+    if with_override {
+        std.sys.Fs.make_dir_all("renders/hito-2d/landing")?
+        std.sys.Fs.write("renders/hito-2d/landing/pose-dormant.png", tiny_png())?
+        std.sys.Fs.write("renders/hito-2d/dormant-hero.png", tiny_png())?
+    }
+}
+
+test "familiar-atlas builds, prefers the Dormant override and writes JSON" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs } {
+        seed_renders(true)?
+        let (rc, out, err) = capture_cli([
+            "familiar-atlas",
+            "--cols",
+            "4",
+            "--rows",
+            "2",
+            "--out",
+            "out/sprites.json",
+            "--json",
+        ])
+        assert rc == 0u8 && err.len() == 0
+        let summary: draconarium.familiar.AtlasSummary =
+            std.json.decode<draconarium.familiar.AtlasSummary>(out)?
+        assert summary.path == "out/sprites.json"
+        assert summary.cols == 4 && summary.rows == 2
+        assert summary.states == 5
+        assert summary.bytes > 0u64
+
+        let text: str = std.sys.Fs.read_text("out/sprites.json")?
+        assert text.contains(r#"\u001b"#)
+        assert text.ends_with("\n")
+        let doc: draconarium.familiar.AtlasDoc =
+            std.json.decode<draconarium.familiar.AtlasDoc>(text)?
+        assert doc.version == 1
+        assert doc.cols == 4 && doc.rows == 2
+        assert doc.source.dir == "renders/hito-2b"
+        assert doc.source.files.len() == 5
+        assert doc.source.files[4] == "renders/hito-2d/landing/pose-dormant.png"
+
+        let keys: [str; 5] = ["passant", "rampant", "volant", "sejant", "dormant"]
+        let poses: [str; 5] = ["Passant", "Rampant", "Volant", "Sejant", "Dormant"]
+        let labels: [str; 5] = ["De guardia", "Cazando", "En vuelo", "Alerta", "Dormido"]
+        assert doc.states.len() == 5
+        for i in 0..5u64 {
+            assert doc.states[i].key == keys[i]
+            assert doc.states[i].pose == poses[i]
+            assert doc.states[i].label == labels[i]
+            assert doc.states[i].lines.len() == 2
+            assert doc.states[i].lines[0].contains(ESC)
+            assert doc.states[i].lines[0].ends_with("${ESC}[0m")
+        }
+    }
+}
+
+test "familiar-atlas prints a human summary and keeps base Dormant without override" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs } {
+        seed_renders(false)?
+        let (rc, out, err) = capture_cli(["familiar-atlas", "--cols", "4", "--rows", "2", "--out", "a.json"])
+        assert rc == 0u8 && err.len() == 0
+        assert out.contains("familiar atlas: a.json (5 states, 4x2,")
+        assert out.ends_with(" bytes)\n")
+        let text: str = std.sys.Fs.read_text("a.json")?
+        let doc: draconarium.familiar.AtlasDoc =
+            std.json.decode<draconarium.familiar.AtlasDoc>(text)?
+        assert doc.source.files[4] == "renders/hito-2b/pose-dormant.png"
+
+        // --renders override is honoured.
+        let (rc2, out2, err2) = capture_cli([
+            "familiar-atlas",
+            "--renders",
+            "renders/hito-2b",
+            "--cols",
+            "4",
+            "--rows",
+            "2",
+            "--out",
+            "b.json",
+        ])
+        assert rc2 == 0u8 && err2.len() == 0
+        assert out2.contains("familiar atlas: b.json")
+    }
+}
+
+test "sprite prints raw ANSI lines or JSON and reports failures" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("renders")?
+        std.sys.Fs.write("renders/pose-rampant.png", tiny_png())?
+        let (rc, out, err) = capture_cli([
+            "sprite",
+            "--in",
+            "renders/pose-rampant.png",
+            "--cols",
+            "4",
+            "--rows",
+            "2",
+            "--raw",
+        ])
+        assert rc == 0u8 && err.len() == 0
+        assert out.ends_with("\n")
+        assert out.contains("${ESC}[38;2;")
+        assert out.contains("${ESC}[0m")
+        assert out.contains("▀")
+
+        let (rc2, out2, err2) = capture_cli([
+            "sprite",
+            "--in",
+            "renders/pose-rampant.png",
+            "--cols",
+            "4",
+            "--rows",
+            "2",
+        ])
+        assert rc2 == 0u8 && err2.len() == 0
+        let doc: draconarium.sprite.SpriteDoc =
+            std.json.decode<draconarium.sprite.SpriteDoc>(out2)?
+        assert doc.cols == 4 && doc.rows == 2
+        assert doc.lines.len() == 2
+        assert doc.lines[0].contains(ESC)
+        assert doc.lines[1].contains(ESC)
+
+        let (rc3, out3, err3) = capture_cli(["sprite", "--in", "missing.png"])
+        assert rc3 == 1u8 && out3.len() == 0
+        assert err3.contains("cannot read missing.png")
+    }
+}
