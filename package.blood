@@ -1,0 +1,6 @@
+Package {
+    name: "draconarium"
+    version: "0.1.0"
+    entry: "draconarium.cli.main"
+    toolchain: "0.0.28"
+}
