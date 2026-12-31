@@ -239,6 +239,8 @@ pub fn main() -> u8 {
         let fam = parse(std.sys.Fs.read_text(args[2]) catch { e => { std.sys.Stdio.eprintln("v5_pro_check: cannot read input"); let _ = e; return 1u8 } })
         report_side("wing_r_membrane", body, compact, fam)
         report_side("wing_l_membrane", body, compact, fam)
+        membrane_parity(fam, body, "wing_r_membrane")
+        membrane_parity(fam, body, "wing_l_membrane")
         scutes(fam, "family", body)
         scutes(compact, "compact", body)
         scute_parity(fam, body, "family")
@@ -253,4 +255,27 @@ test "ray parity classifies points against a closed shell" {
     assert inside(o, 0u64, emberclaw.v3(0.5, 0.5, 0.5))
     assert !inside(o, 0u64, emberclaw.v3(1.5, 0.5, 0.5))
     assert !inside(o, 0u64, emberclaw.v3(0.5, -0.4, 0.5))
+}
+
+/// V4.1: ray parity of every distinct wing membrane vertex against the torso shell.
+priv fn membrane_parity(fam: Obj, body: Obj, name: str) needs { std.sys.Stdio } {
+    let mi = find(fam, name)
+    let seen: Set<u64> = Set.new()
+    let inb = 0u64
+    for q in fam.faces[mi] {
+        if q != std.u64.MAX && !seen.contains(q) {
+            seen.insert(q)
+            if inside(body, 0u64, fam.verts[q]) { inb += 1u64 }
+        }
+    }
+    let tri_mixed = 0u64
+    let f = fam.faces[mi]
+    let k = 0u64
+    while k + 3u64 < f.len() {
+        let n = 0u64
+        for j in 0..3u64 { if inside(body, 0u64, fam.verts[f[k + j]]) { n += 1u64 } }
+        if n > 0u64 && n < 3u64 { tri_mixed += 1u64 }
+        k += 4u64
+    }
+    std.sys.Stdio.eprintln("${name} parity vs torso: ${seen.len()} vertices, ${inb} inside torso shell (hidden), triangles straddling surface ${tri_mixed}")
 }
