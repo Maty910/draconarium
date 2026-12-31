@@ -1,0 +1,57 @@
+/// Standalone V5c exporter based on the input head's original facial surface.
+namespace emberclaw.v5_head_entry
+
+pub fn run(source: str, output: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let source_bytes: Vec<u8> = try {
+        std.sys.Fs.read(source)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("v5c head: cannot read source ${source}")
+            return 1u8
+        }
+    }
+    let parent = std.path.parent(output) ?? ""
+    let made: bool = if parent.len() == 0 || parent == "." {
+        true
+    } else {
+        try { std.sys.Fs.make_dir_all(parent)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    if !made {
+        std.sys.Stdio.eprintln("v5c head: cannot create output directory ${parent}")
+        return 1u8
+    }
+    let head = try {
+        emberclaw.v5_head.mesh_from_obj(source_bytes.view_of())?
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("v5c head: mesh generation failed")
+            return 1u8
+        }
+    }
+    let wrote: bool = try {
+        emberclaw.write_obj(output, head)?
+        let text = std.sys.Fs.read_text(output)?
+        let named = text.replace("o body\n", "o head\n")
+        std.sys.Fs.write_atomic(output, std.bytes.of_str(named).view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => false
+    }
+    if !wrote {
+        std.sys.Stdio.eprintln("v5c head: cannot write ${output}")
+        return 1u8
+    }
+    std.sys.Stdio.eprintln("wrote ${output}: ${head.positions.len()} vertices")
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 2u64 {
+            std.sys.Stdio.eprintln("usage: blood run studies/emberclaw/v5_head_entry.blood -- SOURCE.obj OUTPUT.obj")
+            return 2u8
+        }
+        run(args[0], args[1])
+    }
+}
