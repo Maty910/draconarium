@@ -1,0 +1,21 @@
+namespace emberclaw.v5_arm_claws_tests
+
+test "wrist nail moves onto the thumb and grows; distant claws are untouched" {
+    let w = emberclaw.v5_wing_pts(1.0).wrist
+    let tip = w.add(emberclaw.v3(0.014, -0.067, 0.076))
+    let moved = emberclaw.v5_arm_claws.claw_point(tip, 1.0)
+    assert moved.z - w.z < 0.125 && moved.x < w.x
+    assert moved.y > -0.02 && moved.y < 0.02
+    let far = emberclaw.v3(0.6, 1.2, -0.9)
+    assert emberclaw.v5_arm_claws.claw_point(far, 1.0).x == far.x
+    assert emberclaw.v5_arm_claws.claw_point(tip, 0.0).z == tip.z
+}
+
+test "pro arm body stays a closed connected shell with unchanged anchors" {
+    let m = emberclaw.v5_body(emberclaw.GridConfig { cell: 0.045, margin: 0.08, smooth_passes: 2u64 })?
+    assert emberclaw.mesh_watertight(m)
+    assert emberclaw.mesh_connected(m)
+    assert emberclaw.mesh_signed_volume(m) > 0.35
+    let r = emberclaw.v5_wing_pts(1.0)
+    assert r.elbow.x == 0.521 && r.wrist.y == 0.066
+}
