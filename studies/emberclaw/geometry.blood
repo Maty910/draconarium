@@ -1,0 +1,1216 @@
+/// Self-contained geometry kernel for the Emberclaw study:
+/// vector math, natural cubic splines, smooth distance-field primitives, a
+/// shared-vertex marching-tetrahedra isosurface mesher (edge cache), Taubin
+/// smoothing, outward normals, topology checks and Wavefront OBJ export.
+/// Pure Blood, no external dependencies.
+namespace emberclaw
+
+@derive(Copy, Eq, Show)
+pub enum MeshError {
+    BadInput,
+    EmptyField,
+    TooLarge,
+    NonFinite,
+    OpenBoundary,
+    ExceededTris,
+}
+
+pub fn MeshError.message(e: MeshError) -> str {
+    match e {
+        .BadInput => "invalid mesh configuration",
+        .EmptyField => "distance field has no primitives",
+        .TooLarge => "sampling grid exceeds max_samples",
+        .NonFinite => "distance field or configuration produced a non-finite value",
+        .OpenBoundary => "isosurface touches the sampling grid boundary (not closed)",
+        .ExceededTris => "isosurface exceeds max_tris",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Vectors
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Show)
+pub struct V3 {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+@inline
+pub fn v3(x: f32, y: f32, z: f32) -> V3 {
+    V3 { x, y, z }
+}
+
+@inline
+pub fn V3.add(a: V3, b: V3) -> V3 {
+    v3(a.x + b.x, a.y + b.y, a.z + b.z)
+}
+
+@inline
+pub fn V3.sub(a: V3, b: V3) -> V3 {
+    v3(a.x - b.x, a.y - b.y, a.z - b.z)
+}
+
+@inline
+pub fn V3.mul(a: V3, s: f32) -> V3 {
+    v3(a.x * s, a.y * s, a.z * s)
+}
+
+@inline
+pub fn V3.dot(a: V3, b: V3) -> f32 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+@inline
+pub fn V3.cross(a: V3, b: V3) -> V3 {
+    v3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+}
+
+@inline
+pub fn V3.length(a: V3) -> f32 {
+    std.f32.sqrt(a.x * a.x + a.y * a.y + a.z * a.z)
+}
+
+@inline
+pub fn V3.unit(a: V3) -> V3 {
+    let l = a.length()
+    if std.f32.is_finite(l) && l > 1.0e-12 {
+        a.mul(1.0 / l)
+    } else {
+        v3(0.0, 1.0, 0.0)
+    }
+}
+
+@inline
+pub fn V3.lerp(a: V3, b: V3, t: f32) -> V3 {
+    a.add(b.sub(a).mul(t))
+}
+
+@inline
+pub fn V3.distance(a: V3, b: V3) -> f32 {
+    a.sub(b).length()
+}
+
+@inline
+pub fn lerpf(a: f32, b: f32, t: f32) -> f32 {
+    a * (1.0 - t) + b * t
+}
+
+@inline
+pub fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
+    let t = std.num.clamp<f32>((x - a) / (b - a), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+@inline
+pub fn clampf(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+@inline
+pub fn minf(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+@inline
+pub fn maxf(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+// ---------------------------------------------------------------------------
+// Natural cubic spline with centripetal knots (matches the approved anatomy)
+// ---------------------------------------------------------------------------
+
+pub struct Curve3D {
+    pub knots: Vec<f32>
+    priv knots64: Vec<f64>
+    priv coeffs: Vec<f64>
+    priv single: V3
+    priv non_empty: bool
+}
+
+priv fn curve_dist64(a: V3, b: V3) -> f64 {
+    let dx = b.x.to_f64() - a.x.to_f64()
+    let dy = b.y.to_f64() - a.y.to_f64()
+    let dz = b.z.to_f64() - a.z.to_f64()
+    std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+}
+
+priv fn curve_thomas(sub: [f64], diag: [f64], sup: [f64], rhs: [f64]) -> Vec<f64> {
+    let n = diag.len
+    let x: Vec<f64> = Vec.with_capacity<f64>(n)
+    if n == 0 {
+        return x
+    }
+    let cp: Vec<f64> = Vec.with_capacity<f64>(n)
+    let dp: Vec<f64> = Vec.with_capacity<f64>(n)
+    for _ in 0..n {
+        cp.push(0.0)
+        dp.push(0.0)
+        x.push(0.0)
+    }
+    cp[0] = if n > 1 { sup[0] / diag[0] } else { 0.0 }
+    dp[0] = rhs[0] / diag[0]
+    for i in 1..n {
+        let denom = diag[i] - sub[i] * cp[i - 1]
+        cp[i] = if i + 1 < n { sup[i] / denom } else { 0.0 }
+        dp[i] = (rhs[i] - sub[i] * dp[i - 1]) / denom
+    }
+    x[n - 1] = dp[n - 1]
+    let k = n - 1
+    while k > 0 {
+        k -= 1
+        x[k] = dp[k] - cp[k] * x[k + 1]
+    }
+    x
+}
+
+priv fn curve_natural_m(y: [f64], h: [f64]) -> Vec<f64> {
+    let n = y.len
+    let m: Vec<f64> = Vec.with_capacity<f64>(n)
+    for _ in 0..n {
+        m.push(0.0)
+    }
+    if n < 3 {
+        return m
+    }
+    let inner = n - 2
+    let sub: Vec<f64> = Vec.with_capacity<f64>(inner)
+    let diag: Vec<f64> = Vec.with_capacity<f64>(inner)
+    let sup: Vec<f64> = Vec.with_capacity<f64>(inner)
+    let rhs: Vec<f64> = Vec.with_capacity<f64>(inner)
+    for k in 0..inner {
+        let i = k + 1
+        let h0 = h[i - 1]
+        let h1 = h[i]
+        sub.push(if k == 0 { 0.0 } else { h0 })
+        diag.push(2.0 * (h0 + h1))
+        sup.push(if k + 1 == inner { 0.0 } else { h1 })
+        rhs.push(6.0 * ((y[i + 1] - y[i]) / h1 - (y[i] - y[i - 1]) / h0))
+    }
+    let sol = curve_thomas(sub.view_of(), diag.view_of(), sup.view_of(), rhs.view_of())
+    for k in 0..inner {
+        m[k + 1] = sol[k]
+    }
+    m
+}
+
+priv fn curve_push_axis(mut coeffs: Vec<f64>, y0: f64, y1: f64, m0: f64, m1: f64, hi: f64) {
+    let b = (y1 - y0) / hi - hi * (2.0 * m0 + m1) / 6.0
+    let c = 0.5 * m0
+    let d = (m1 - m0) / (6.0 * hi)
+    coeffs.push(y0)
+    coeffs.push(b)
+    coeffs.push(c)
+    coeffs.push(d)
+}
+
+pub fn Curve3D.centripetal(pts: [V3]) -> Curve3D {
+    let clean: Vec<V3> = Vec.with_capacity<V3>(pts.len)
+    for i in 0..pts.len {
+        let p = pts[i]
+        if !(std.f32.is_finite(p.x) && std.f32.is_finite(p.y) && std.f32.is_finite(p.z)) {
+            continue
+        }
+        if clean.len() == 0 || curve_dist64(clean[clean.len() - 1], p) > 1.0e-12 {
+            clean.push(p)
+        }
+    }
+    let n = clean.len()
+    if n == 0 {
+        return Curve3D { knots: Vec.new<f32>(), knots64: Vec.new<f64>(), coeffs: Vec.new<f64>(),
+                         single: v3(0.0, 0.0, 0.0), non_empty: false }
+    }
+    if n == 1 {
+        let k32: Vec<f32> = Vec.new<f32>()
+        let k64: Vec<f64> = Vec.new<f64>()
+        k32.push(0.0f32)
+        k64.push(0.0f64)
+        return Curve3D { knots: k32, knots64: k64, coeffs: Vec.new<f64>(),
+                         single: clean[0], non_empty: true }
+    }
+    let n_seg = n - 1
+    let h: Vec<f64> = Vec.with_capacity<f64>(n_seg)
+    let sum = 0.0f64
+    for i in 0..n_seg {
+        let dt = std.f64.sqrt(curve_dist64(clean[i], clean[i + 1]))
+        h.push(dt)
+        sum += dt
+    }
+    let knots64: Vec<f64> = Vec.with_capacity<f64>(n)
+    let knots: Vec<f32> = Vec.with_capacity<f32>(n)
+    let acc = 0.0f64
+    knots64.push(0.0)
+    knots.push(0.0f32)
+    for i in 0..n_seg {
+        h[i] = h[i] / sum
+        acc = if i + 1 == n_seg { 1.0 } else { acc + h[i] }
+        knots64.push(acc)
+        knots.push(acc.to_f32())
+    }
+    let xs: Vec<f64> = Vec.with_capacity<f64>(n)
+    let ys: Vec<f64> = Vec.with_capacity<f64>(n)
+    let zs: Vec<f64> = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        xs.push(clean[i].x.to_f64())
+        ys.push(clean[i].y.to_f64())
+        zs.push(clean[i].z.to_f64())
+    }
+    let mx = curve_natural_m(xs.view_of(), h.view_of())
+    let my = curve_natural_m(ys.view_of(), h.view_of())
+    let mz = curve_natural_m(zs.view_of(), h.view_of())
+    let coeffs: Vec<f64> = Vec.with_capacity<f64>(n_seg * 12)
+    for i in 0..n_seg {
+        let hi = knots64[i + 1] - knots64[i]
+        curve_push_axis(mut coeffs, xs[i], xs[i + 1], mx[i], mx[i + 1], hi)
+        curve_push_axis(mut coeffs, ys[i], ys[i + 1], my[i], my[i + 1], hi)
+        curve_push_axis(mut coeffs, zs[i], zs[i + 1], mz[i], mz[i + 1], hi)
+    }
+    Curve3D { knots: move knots, knots64: move knots64, coeffs: move coeffs, single: clean[0], non_empty: true }
+}
+
+priv fn curve_seg(knots64: [f64], u: f64) -> u64 {
+    let n_seg = knots64.len - 1
+    if u <= knots64[0] {
+        return 0
+    }
+    if u >= knots64[n_seg] {
+        return n_seg - 1
+    }
+    let lo = 0u64
+    let hi = n_seg - 1
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2
+        if knots64[mid] <= u {
+            lo = mid
+        } else {
+            hi = mid - 1
+        }
+    }
+    lo
+}
+
+pub fn Curve3D.eval(c: Curve3D, u_in: f32) -> V3 {
+    if !c.non_empty {
+        return v3(0.0, 0.0, 0.0)
+    }
+    if c.coeffs.len() == 0 {
+        return c.single
+    }
+    let u = clampf(u_in, 0.0, 1.0).to_f64()
+    let seg = curve_seg(c.knots64.view_of(), u)
+    let h = u - c.knots64[seg]
+    let b = seg * 12
+    let x = c.coeffs[b] + (c.coeffs[b + 1] + (c.coeffs[b + 2] + c.coeffs[b + 3] * h) * h) * h
+    let y = c.coeffs[b + 4] + (c.coeffs[b + 5] + (c.coeffs[b + 6] + c.coeffs[b + 7] * h) * h) * h
+    let z = c.coeffs[b + 8] + (c.coeffs[b + 9] + (c.coeffs[b + 10] + c.coeffs[b + 11] * h) * h) * h
+    v3(x.to_f32(), y.to_f32(), z.to_f32())
+}
+
+// ---------------------------------------------------------------------------
+// Smooth distance field: sequential primitives with cubic smooth union
+// ---------------------------------------------------------------------------
+
+pub enum Prim {
+    Sphere { center: V3, radius: f32 }
+    Capsule { a: V3, b: V3, radius: f32 }
+    Box { center: V3, half: V3, radius: f32 }
+    /// Elliptical tapered tube between `a` and `b`: cross-section half-width
+    /// `ax..bx` along the horizontal side axis and `ay..by` along the vertical
+    /// axis perpendicular to the segment. Rounded end caps.
+    Tube { a: V3, b: V3, ax: f32, ay: f32, bx: f32, by: f32 }
+    /// One continuous smooth swept tube: dense stations `pts` with radii
+    /// `radii` evaluated as a tapered-capsule union (single hard min inside the
+    /// primitive, NO per-segment smooth union), so there are no periodic
+    /// capsule-junction ripples along the limb.
+    Sweep { pts: Vec<V3>, radii: Vec<f32> }
+    /// Dense oval sweep. `widths` is the transverse axis toward the alar fold;
+    /// `depths` is the perpendicular axis. `fold` fixes the section frame and
+    /// is projected off each local tangent before use.
+    SweepOval { pts: Vec<V3>, widths: Vec<f32>, depths: Vec<f32>, fold: V3 }
+}
+
+pub struct Part {
+    pub prim: Prim
+    pub blend_k: f32 = 0.0
+    pub lo: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub hi: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+@inline
+priv fn min3(a: V3, b: V3) -> V3 {
+    v3(minf(a.x, b.x), minf(a.y, b.y), minf(a.z, b.z))
+}
+
+@inline
+priv fn max3(a: V3, b: V3) -> V3 {
+    v3(maxf(a.x, b.x), maxf(a.y, b.y), maxf(a.z, b.z))
+}
+
+/// C2 cubic polynomial smooth minimum (Inigo Quilez).
+@inline
+pub fn smin(a: f32, b: f32, k: f32) -> f32 {
+    if k <= 0.0 {
+        return minf(a, b)
+    }
+    let h = maxf(k - std.f32.abs(a - b), 0.0) / k
+    minf(a, b) - h * h * h * k * (1.0 / 6.0)
+}
+
+pub fn prim_bounds(prim: Prim) -> (V3, V3) {
+    match prim {
+        .Sphere { center, radius } => {
+            let r = std.f32.abs(radius)
+            let ext = v3(r, r, r)
+            (center.sub(ext), center.add(ext))
+        }
+        .Capsule { a, b, radius } => {
+            let r = std.f32.abs(radius)
+            let ext = v3(r, r, r)
+            (min3(a, b).sub(ext), max3(a, b).add(ext))
+        }
+        .Box { center, half, radius } => {
+            let r = std.f32.abs(radius)
+            let ext = v3(std.f32.abs(half.x) + r, std.f32.abs(half.y) + r, std.f32.abs(half.z) + r)
+            (center.sub(ext), center.add(ext))
+        }
+        .Tube { a, b, ax, ay, bx, by } => {
+            let r = maxf(maxf(std.f32.abs(ax), std.f32.abs(ay)), maxf(std.f32.abs(bx), std.f32.abs(by)))
+            let ext = v3(r, r, r)
+            (min3(a, b).sub(ext), max3(a, b).add(ext))
+        }
+        .Sweep { pts, radii } => {
+            let lo = v3(1.0e9, 1.0e9, 1.0e9)
+            let hi = v3(-1.0e9, -1.0e9, -1.0e9)
+            let rmax = 0.0f32
+            let n = minf(pts.len().to_f32(), radii.len().to_f32()).to_u64()
+            for i in 0..n {
+                lo = min3(lo, pts[i])
+                hi = max3(hi, pts[i])
+                rmax = maxf(rmax, std.f32.abs(radii[i]))
+            }
+            let ext = v3(rmax, rmax, rmax)
+            (lo.sub(ext), hi.add(ext))
+        }
+        .SweepOval { pts, widths, depths, fold: _ } => {
+            let lo = v3(1.0e9, 1.0e9, 1.0e9)
+            let hi = v3(-1.0e9, -1.0e9, -1.0e9)
+            let rmax = 0.0f32
+            let n = minf(pts.len().to_f32(), minf(widths.len().to_f32(), depths.len().to_f32())).to_u64()
+            for i in 0..n {
+                lo = min3(lo, pts[i])
+                hi = max3(hi, pts[i])
+                rmax = maxf(rmax, maxf(std.f32.abs(widths[i]), std.f32.abs(depths[i])))
+            }
+            let ext = v3(rmax, rmax, rmax)
+            (lo.sub(ext), hi.add(ext))
+        }
+    }
+}
+
+pub fn part_of(prim: Prim, blend_k: f32) -> Part {
+    let bounds = prim_bounds(prim)
+    Part { prim: prim.clone(), blend_k, lo: bounds.0, hi: bounds.1 }
+}
+
+@inline
+priv fn aabb_distance(part: Part, p: V3) -> f32 {
+    let dx = maxf(maxf(part.lo.x - p.x, 0.0), p.x - part.hi.x)
+    let dy = maxf(maxf(part.lo.y - p.y, 0.0), p.y - part.hi.y)
+    let dz = maxf(maxf(part.lo.z - p.z, 0.0), p.z - part.hi.z)
+    std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+}
+
+pub fn prim_eval(prim: Prim, p: V3) -> f32 {
+    match prim {
+        .Sphere { center, radius } => p.sub(center).length() - radius
+        .Capsule { a, b, radius } => {
+            let pa = p.sub(a)
+            let ba = b.sub(a)
+            let baba = ba.dot(ba)
+            if baba < 1.0e-16 {
+                return pa.length() - radius
+            }
+            let h = clampf(pa.dot(ba) / baba, 0.0, 1.0)
+            pa.sub(ba.mul(h)).length() - radius
+        }
+        .Box { center, half, radius } => box_distance(center, half, p) - radius
+        .Tube { a, b, ax, ay, bx, by } => prim_tube_eval(a, b, ax, ay, bx, by, p),
+        .Sweep { pts, radii } => prim_sweep_eval(pts, radii, p),
+        .SweepOval { pts, widths, depths, fold } => prim_oval_sweep_eval(pts, widths, depths, fold, p),
+    }
+}
+
+priv fn prim_oval_sweep_eval(pts: [V3], widths: [f32], depths: [f32], fold: V3, p: V3) -> f32 {
+    let n = minf(pts.len().to_f32(), minf(widths.len().to_f32(), depths.len().to_f32())).to_u64()
+    if n == 0 {
+        return 1.0e9
+    }
+    if n == 1 {
+        let r = maxf(widths[0], depths[0])
+        return p.sub(pts[0]).length() - r
+    }
+    let best_center_sq = 1.0e30f32
+    let best_distance = 1.0e9f32
+    for i in 0..(n - 1u64) {
+        let ab = pts[i + 1u64].sub(pts[i])
+        let l2 = ab.dot(ab)
+        let tangent = if l2 > 1.0e-18 { ab.mul(1.0 / std.f32.sqrt(l2)) } else { v3(0.0, 0.0, 1.0) }
+        let pa = p.sub(pts[i])
+        let t = if l2 > 1.0e-18 { clampf(pa.dot(ab) / l2, 0.0, 1.0) } else { 0.0 }
+        // Station tangents are shared by both adjacent intervals. This makes
+        // the frame interpolate continuously instead of restarting per chord.
+        let prev_i = if i > 0u64 { i - 1u64 } else { i }
+        let next_i = if i + 2u64 < n { i + 2u64 } else { i + 1u64 }
+        let tangent0 = pts[i + 1u64].sub(pts[prev_i]).unit()
+        let tangent1 = pts[next_i].sub(pts[i]).unit()
+        let smooth_tangent = tangent0.lerp(tangent1, t).unit()
+        let raw = fold.sub(smooth_tangent.mul(fold.dot(smooth_tangent)))
+        let ex = if raw.length() > 1.0e-5 { raw.unit() } else { v3(1.0, 0.0, 0.0).sub(smooth_tangent.mul(smooth_tangent.x)).unit() }
+        let ey = smooth_tangent.cross(ex).unit()
+        let center = pts[i].add(ab.mul(t))
+        let delta = p.sub(center)
+        let center_sq = delta.dot(delta)
+        let x = delta.dot(ex)
+        let y = delta.dot(ey)
+        let rx = maxf(lerpf(widths[i], widths[i + 1u64], t), 1.0e-5)
+        let ry = maxf(lerpf(depths[i], depths[i + 1u64], t), 1.0e-5)
+        let radial = std.f32.sqrt((x / rx) * (x / rx) + (y / ry) * (y / ry))
+        let side = (radial - 1.0) * minf(rx, ry)
+        let axial = pa.dot(tangent)
+        if center_sq < best_center_sq {
+            best_center_sq = center_sq
+            // One nearest centerline point defines one section. Internal
+            // stations are not capped or unioned, so there is no repeated
+            // axial capsule boundary to imprint a ring onto the surface.
+            let first_cap = i == 0u64 && t == 0.0
+            let last_cap = i + 2u64 == n && t == 1.0
+            if first_cap || last_cap {
+                let outside = if first_cap { -axial } else { axial - std.f32.sqrt(l2) }
+                let cap_r = minf(rx, ry)
+                let cap_q = std.f32.sqrt(radial * radial + (outside / cap_r) * (outside / cap_r))
+                best_distance = (cap_q - 1.0) * cap_r
+            } else {
+                best_distance = side
+            }
+        }
+    }
+    best_distance
+}
+
+/// Distance to a dense tapered-capsule sweep. The hard min over stations is
+/// evaluated inside this single primitive, so no cascade of smooth unions can
+/// imprint the station spacing onto the surface.
+priv fn prim_sweep_eval(pts: [V3], radii: [f32], p: V3) -> f32 {
+    let n = pts.len
+    if n == 0 || radii.len == 0 {
+        return 1.0e9
+    }
+    if n == 1 || radii.len == 1 {
+        return p.sub(pts[0]).length() - radii[0]
+    }
+    let last = if n < radii.len { n } else { radii.len }
+    if last < 2 {
+        return p.sub(pts[0]).length() - radii[0]
+    }
+    let best = 1.0e9f32
+    for i in 0..(last - 1u64) {
+        let a = pts[i]
+        let b = pts[i + 1u64]
+        let ab = b.sub(a)
+        let l2 = ab.dot(ab)
+        let pa = p.sub(a)
+        let t = if l2 > 1.0e-18 { clampf(pa.dot(ab) / l2, 0.0, 1.0) } else { 0.0 }
+        let diff = pa.sub(ab.mul(t))
+        let q2 = diff.dot(diff)
+        let r = lerpf(radii[i], radii[i + 1u64], t)
+        // d = sqrt(q2) - r improves the current best only when
+        // sqrt(q2) < best + r (with best + r > 0). Avoid a sqrt per station.
+        let bound = best + r
+        if bound > 0.0 && q2 < bound * bound {
+            best = std.f32.sqrt(q2) - r
+        }
+    }
+    best
+}
+
+@inline
+priv fn box_distance(center: V3, half: V3, p: V3) -> f32 {
+    let qx = std.f32.abs(p.x - center.x) - half.x
+    let qy = std.f32.abs(p.y - center.y) - half.y
+    let qz = std.f32.abs(p.z - center.z) - half.z
+    let ox = maxf(qx, 0.0)
+    let oy = maxf(qy, 0.0)
+    let oz = maxf(qz, 0.0)
+    let outside = std.f32.sqrt(ox * ox + oy * oy + oz * oz)
+    let inside = minf(maxf(qx, maxf(qy, qz)), 0.0)
+    outside + inside
+}
+
+priv fn prim_tube_eval(a: V3, b: V3, ax: f32, ay: f32, bx: f32, by: f32, p: V3) -> f32 {
+    let ab = b.sub(a)
+    let l2 = ab.dot(ab)
+    if l2 < 1.0e-14 {
+        let r = maxf(maxf(ax, ay), maxf(bx, by))
+        return p.sub(a).length() - r
+    }
+    let l = std.f32.sqrt(l2)
+    let axis = ab.mul(1.0 / l)
+    let v = p.sub(a)
+    let z = v.dot(axis)
+    let rvec = v.sub(axis.mul(z))
+    // Side frame: world X projected perpendicular to the axis.
+    let ex_raw = v3(1.0, 0.0, 0.0).sub(axis.mul(axis.x))
+    let exl = ex_raw.length()
+    let ex = if exl > 1.0e-5 {
+        ex_raw.mul(1.0 / exl)
+    } else {
+        v3(0.0, 1.0, 0.0).sub(axis.mul(axis.y)).unit()
+    }
+    let ey = axis.cross(ex).unit()
+    let vx = rvec.dot(ex)
+    let vy = rvec.dot(ey)
+    let t = clampf(z / l, 0.0, 1.0)
+    let rx = maxf(lerpf(ax, bx, t), 1.0e-5)
+    let ry = maxf(lerpf(ay, by, t), 1.0e-5)
+    let re = minf(rx, ry)
+    let k = std.f32.sqrt((vx / rx) * (vx / rx) + (vy / ry) * (vy / ry))
+    let s = if z < 0.0 { -z } else if z > l { z - l } else { 0.0 }
+    let k3 = std.f32.sqrt(k * k + (s / re) * (s / re))
+    (k3 - 1.0) * re
+}
+
+pub struct Field {
+    pub parts: Vec<Part>
+    /// Optional smooth bounding box clip (used to flatten/limit the torso rump).
+    pub clip_min: V3
+    pub clip_max: V3
+    pub clip_k: f32
+}
+
+pub fn field_new() -> Field {
+    let big = 1.0e6f32
+    Field {
+        parts: Vec.new<Part>()
+        clip_min: v3(-big, -big, -big)
+        clip_max: v3(big, big, big)
+        clip_k: 0.0
+    }
+}
+
+/// Restrict the field smoothly to an axis-aligned box (smooth intersection).
+pub fn field_set_clip(mut f: Field, lo: V3, hi: V3, k: f32) {
+    f.clip_min = lo
+    f.clip_max = hi
+    f.clip_k = k
+}
+
+/// Append a primitive. `blend_k > 0` smooth-unions it into the accumulated
+/// field; the very first primitive ignores `blend_k`.
+pub fn field_push(mut f: Field, prim: Prim, blend_k: f32) {
+    let k = if f.parts.len() == 0 { 0.0 } else { blend_k }
+    f.parts.push(part_of(prim, k))
+}
+
+pub fn field_eval(f: Field, p: V3) -> f32 {
+    let first = true
+    let acc = 1.0e9f32
+    for part in f.parts {
+        let k = part.blend_k
+        if !first {
+            let lb = aabb_distance(part, p)
+            if lb >= acc + k {
+                continue
+            }
+        }
+        let d = prim_eval(part.prim, p)
+        if first {
+            acc = d
+            first = false
+        } else {
+            acc = smin(acc, d, k)
+        }
+    }
+    if f.clip_k > 0.0 {
+        let center = f.clip_min.add(f.clip_max).mul(0.5)
+        let half = f.clip_max.sub(f.clip_min).mul(0.5)
+        let box_d = box_distance(center, half, p)
+        // Smooth maximum = intersection with the clip box.
+        acc = -smin(-acc, -box_d, f.clip_k)
+    }
+    acc
+}
+
+pub fn field_bounds(f: Field) -> (V3, V3) {
+    let lo = v3(1.0e9, 1.0e9, 1.0e9)
+    let hi = v3(-1.0e9, -1.0e9, -1.0e9)
+    for part in f.parts {
+        lo = min3(lo, part.lo)
+        hi = max3(hi, part.hi)
+    }
+    if f.clip_k > 0.0 {
+        lo = max3(lo, f.clip_min)
+        hi = min3(hi, f.clip_max)
+    }
+    (lo, hi)
+}
+
+// ---------------------------------------------------------------------------
+// Mesh container
+// ---------------------------------------------------------------------------
+
+pub struct Mesh {
+    pub positions: Vec<V3>
+    pub normals: Vec<V3>
+    /// Triangle list, three u32 vertex indices per triangle, CCW outward.
+    pub indices: Vec<u32>
+}
+
+pub fn mesh_new() -> Mesh {
+    Mesh { positions: Vec.new<V3>(), normals: Vec.new<V3>(), indices: Vec.new<u32>() }
+}
+
+pub fn Mesh.vertex_count(m: Mesh) -> u64 {
+    m.positions.len()
+}
+
+pub fn Mesh.triangle_count(m: Mesh) -> u64 {
+    m.indices.len() / 3u64
+}
+
+pub fn Mesh.duplicate(m: Mesh) -> Mesh {
+    let positions: Vec<V3> = Vec.with_capacity<V3>(m.positions.len())
+    for p in m.positions {
+        positions.push(p)
+    }
+    let normals: Vec<V3> = Vec.with_capacity<V3>(m.normals.len())
+    for n in m.normals {
+        normals.push(n)
+    }
+    let indices: Vec<u32> = Vec.with_capacity<u32>(m.indices.len())
+    for i in m.indices {
+        indices.push(i)
+    }
+    Mesh { positions, normals, indices }
+}
+
+// ---------------------------------------------------------------------------
+// Marching tetrahedra (6-tet Kuhn cube split) with shared edge cache
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct GridConfig {
+    pub cell: f32 = 0.024
+    /// Extra padding around the field AABB so the surface stays strictly inside the grid.
+    pub margin: f32 = 0.08
+    /// Taubin smoothing passes (0 disables). The hand below y=0.09 is untouched.
+    pub smooth_passes: u64 = 2
+    pub max_tris: u32 = 400_000
+    pub max_samples: u32 = 2_000_000
+}
+
+@derive(Copy)
+priv struct GridSpec {
+    nx: u64
+    ny: u64
+    nz: u64
+    sx: u64
+    sy: u64
+    min: V3
+    step: f32
+}
+
+priv struct MarchState {
+    mesh: Mesh
+    edges: Map<u64, u32>
+}
+
+@inline
+priv fn grid_pos(spec: GridSpec, ix: u64, iy: u64, iz: u64) -> V3 {
+    v3(spec.min.x + ix.to_f32() * spec.step, spec.min.y + iy.to_f32() * spec.step,
+       spec.min.z + iz.to_f32() * spec.step)
+}
+
+priv fn march_edge_vertex(mut st: MarchState, values: [f32], spec: GridSpec, c0: u64, c1: u64) -> u64 {
+    let lo = if c0 < c1 { c0 } else { c1 }
+    let hi = if c0 < c1 { c1 } else { c0 }
+    let key = (lo << 32) | hi
+    if st.edges.get_cloned(key) is .Some(id) {
+        return id.to_u64()
+    }
+    let d_lo = values[lo]
+    let denom = values[hi] - d_lo
+    let t = if std.f32.abs(denom) > 1.0e-20 {
+        clampf(-d_lo / denom, 1.0e-5, 0.99999)
+    } else {
+        0.5
+    }
+    let lx = lo % spec.sx
+    let lt = lo / spec.sx
+    let ly = lt % spec.sy
+    let lz = lt / spec.sy
+    let hx = hi % spec.sx
+    let ht = hi / spec.sx
+    let hy = ht % spec.sy
+    let hz = ht / spec.sy
+    let p_lo = grid_pos(spec, lx, ly, lz)
+    let p_hi = grid_pos(spec, hx, hy, hz)
+    let p = p_lo.add(p_hi.sub(p_lo).mul(t))
+    let id = st.mesh.positions.len()
+    st.mesh.positions.push(p)
+    st.edges.insert(key, id.to_u32())
+    id
+}
+
+priv fn march_emit_tri(mut st: MarchState, values: [f32], spec: GridSpec, max_tris: u64,
+                       e0: u64, e1: u64, e2: u64, e3: u64, e4: u64, e5: u64) fails { MeshError } {
+    if st.mesh.indices.len() / 3 + 1 > max_tris {
+        fail .ExceededTris
+    }
+    let v0 = march_edge_vertex(mut st, values, spec, e0, e1)
+    let v1 = march_edge_vertex(mut st, values, spec, e2, e3)
+    let v2 = march_edge_vertex(mut st, values, spec, e4, e5)
+    st.mesh.indices.push(v0.to_u32())
+    st.mesh.indices.push(v1.to_u32())
+    st.mesh.indices.push(v2.to_u32())
+}
+
+priv fn march_emit_quad(mut st: MarchState, values: [f32], spec: GridSpec, max_tris: u64,
+                        e0: u64, e1: u64, e2: u64, e3: u64,
+                        e4: u64, e5: u64, e6: u64, e7: u64) fails { MeshError } {
+    if st.mesh.indices.len() / 3 + 2 > max_tris {
+        fail .ExceededTris
+    }
+    let p0 = march_edge_vertex(mut st, values, spec, e0, e1)
+    let p1 = march_edge_vertex(mut st, values, spec, e2, e3)
+    let p2 = march_edge_vertex(mut st, values, spec, e4, e5)
+    let p3 = march_edge_vertex(mut st, values, spec, e6, e7)
+    let p0v = st.mesh.positions[p0]
+    let p1v = st.mesh.positions[p1]
+    let p2v = st.mesh.positions[p2]
+    let p3v = st.mesh.positions[p3]
+    let short_diag = p0v.sub(p2v).length() <= p1v.sub(p3v).length()
+    if short_diag {
+        st.mesh.indices.push(p0.to_u32())
+        st.mesh.indices.push(p1.to_u32())
+        st.mesh.indices.push(p2.to_u32())
+        st.mesh.indices.push(p0.to_u32())
+        st.mesh.indices.push(p2.to_u32())
+        st.mesh.indices.push(p3.to_u32())
+    } else {
+        st.mesh.indices.push(p0.to_u32())
+        st.mesh.indices.push(p1.to_u32())
+        st.mesh.indices.push(p3.to_u32())
+        st.mesh.indices.push(p1.to_u32())
+        st.mesh.indices.push(p2.to_u32())
+        st.mesh.indices.push(p3.to_u32())
+    }
+}
+
+/// March one positively oriented tetrahedron `(a,b,c,d)` with `dot(b-a, cross(c-a,d-a)) > 0`
+/// using the canonical 16-case table, emitting outward-CCW triangles.
+priv fn march_tet(mut st: MarchState, values: [f32], spec: GridSpec, max_tris: u64,
+                  ci: [u64; 8], cv: [f32; 8], t0: u64, t1: u64, t2: u64, t3: u64) fails { MeshError } {
+    let mask = (if cv[t0] <= 0.0 { 1u32 } else { 0u32 })
+        | (if cv[t1] <= 0.0 { 2u32 } else { 0u32 })
+        | (if cv[t2] <= 0.0 { 4u32 } else { 0u32 })
+        | (if cv[t3] <= 0.0 { 8u32 } else { 0u32 })
+    if mask == 0u32 || mask == 15u32 {
+        return
+    }
+    let ca = ci[t0]
+    let cb = ci[t1]
+    let cc = ci[t2]
+    let cd = ci[t3]
+    match mask {
+        1u32 => march_emit_tri(mut st, values, spec, max_tris, ca, cb, ca, cc, ca, cd)?
+        14u32 => march_emit_tri(mut st, values, spec, max_tris, ca, cb, ca, cd, ca, cc)?
+        2u32 => march_emit_tri(mut st, values, spec, max_tris, cb, ca, cb, cd, cb, cc)?
+        13u32 => march_emit_tri(mut st, values, spec, max_tris, cb, ca, cb, cc, cb, cd)?
+        4u32 => march_emit_tri(mut st, values, spec, max_tris, cc, ca, cc, cb, cc, cd)?
+        11u32 => march_emit_tri(mut st, values, spec, max_tris, cc, ca, cc, cd, cc, cb)?
+        8u32 => march_emit_tri(mut st, values, spec, max_tris, cd, ca, cd, cc, cd, cb)?
+        7u32 => march_emit_tri(mut st, values, spec, max_tris, cd, ca, cd, cb, cd, cc)?
+        3u32 => march_emit_quad(mut st, values, spec, max_tris, ca, cc, ca, cd, cb, cd, cb, cc)?
+        12u32 => march_emit_quad(mut st, values, spec, max_tris, cc, ca, cc, cb, cd, cb, cd, ca)?
+        5u32 => march_emit_quad(mut st, values, spec, max_tris, ca, cd, ca, cb, cc, cb, cc, cd)?
+        10u32 => march_emit_quad(mut st, values, spec, max_tris, cb, cc, cb, ca, cd, ca, cd, cc)?
+        6u32 => march_emit_quad(mut st, values, spec, max_tris, cb, ca, cb, cd, cc, cd, cc, ca)?
+        _ => march_emit_quad(mut st, values, spec, max_tris, ca, cb, ca, cc, cd, cc, cd, cb)?
+    }
+}
+
+/// March pre-sampled scalar values laid out `(iz*(ny+1) + iy)*(nx+1) + ix`.
+/// Boundary values must be positive (surface strictly inside the grid).
+pub fn march_samples(values: [f32], config: GridConfig, lo: V3, nx: u64, ny: u64, nz: u64) -> Mesh fails { MeshError } {
+    let spec = GridSpec { nx, ny, nz, sx: nx + 1, sy: ny + 1, min: lo, step: config.cell }
+    let plane = spec.sx * spec.sy
+    if values.len != plane * (nz + 1) {
+        fail .BadInput
+    }
+    let st = MarchState { mesh: mesh_new(), edges: Map.new<u64, u32>() }
+    let max_tris = config.max_tris.to_u64()
+    for iz in 0..nz {
+        let z0 = iz * plane
+        for iy in 0..ny {
+            let y0 = iy * spec.sx
+            for ix in 0..nx {
+                let c0 = z0 + y0 + ix
+                // Try to avoid touching the array for empty cells: sample the 8 corners.
+                let in0 = values[c0] <= 0.0
+                if (values[c0 + 1] <= 0.0) == in0 && (values[c0 + spec.sx] <= 0.0) == in0
+                    && (values[c0 + spec.sx + 1] <= 0.0) == in0
+                    && (values[c0 + plane] <= 0.0) == in0
+                    && (values[c0 + plane + 1] <= 0.0) == in0
+                    && (values[c0 + plane + spec.sx] <= 0.0) == in0
+                    && (values[c0 + plane + spec.sx + 1] <= 0.0) == in0 {
+                    continue
+                }
+                let c2 = c0 + spec.sx
+                let c4 = c0 + plane
+                let c6 = c4 + spec.sx
+                let ci: [u64; 8] = [c0, c0 + 1, c2, c2 + 1, c4, c4 + 1, c6, c6 + 1]
+                let cv: [f32; 8] = [values[ci[0]], values[ci[1]], values[ci[2]], values[ci[3]],
+                                     values[ci[4]], values[ci[5]], values[ci[6]], values[ci[7]]]
+                // Kuhn 6-tetrahedra split, every tetra positively oriented and face-consistent.
+                march_tet(mut st, values, spec, max_tris, ci, cv, 0, 1, 3, 7)?
+                march_tet(mut st, values, spec, max_tris, ci, cv, 0, 5, 1, 7)?
+                march_tet(mut st, values, spec, max_tris, ci, cv, 0, 3, 2, 7)?
+                march_tet(mut st, values, spec, max_tris, ci, cv, 0, 2, 6, 7)?
+                march_tet(mut st, values, spec, max_tris, ci, cv, 0, 4, 5, 7)?
+                march_tet(mut st, values, spec, max_tris, ci, cv, 0, 6, 4, 7)?
+            }
+        }
+    }
+    move st.mesh
+}
+
+// ---------------------------------------------------------------------------
+// Normals, smoothing
+// ---------------------------------------------------------------------------
+
+/// Area-weighted vertex normals from triangle winding.
+pub fn recompute_normals(mut m: Mesh) {
+    let n = m.positions.len()
+    m.normals.clear()
+    for _ in 0..n {
+        m.normals.push(v3(0.0, 0.0, 0.0))
+    }
+    let tris = m.indices.len() / 3
+    for t in 0..tris {
+        let i0 = m.indices[3 * t].to_u64()
+        let i1 = m.indices[3 * t + 1].to_u64()
+        let i2 = m.indices[3 * t + 2].to_u64()
+        let p0 = m.positions[i0]
+        let p1 = m.positions[i1]
+        let p2 = m.positions[i2]
+        let fnv = p1.sub(p0).cross(p2.sub(p0))
+        m.normals[i0] = m.normals[i0].add(fnv)
+        m.normals[i1] = m.normals[i1].add(fnv)
+        m.normals[i2] = m.normals[i2].add(fnv)
+    }
+    for i in 0..n {
+        let l = m.normals[i].length()
+        if std.f32.is_finite(l) && l > 1.0e-20 {
+            m.normals[i] = m.normals[i].mul(1.0 / l)
+        } else {
+            m.normals[i] = v3(0.0, 1.0, 0.0)
+        }
+    }
+}
+
+/// Two weighted Taubin passes, fading out below y=0.09..0.26 so the planted
+/// hand, thumb and nail region keep their sculpted shape. Vertex order is preserved.
+pub fn smooth_taubin(mut m: Mesh, passes: u64) {
+    let n = m.positions.len()
+    let tris = m.indices.len() / 3
+    if n == 0 || tris == 0 {
+        return
+    }
+    let acc: Vec<V3> = Vec.with_capacity<V3>(n)
+    let cnt: Vec<f32> = Vec.with_capacity<f32>(n)
+    for _ in 0..passes {
+        for phase in 0..2u64 {
+            let factor = if phase == 0u64 { 0.42f32 } else { -0.43f32 }
+            acc.clear()
+            cnt.clear()
+            for _ in 0..n {
+                acc.push(v3(0.0, 0.0, 0.0))
+                cnt.push(0.0)
+            }
+            for t in 0..tris {
+                let i0 = m.indices[3 * t].to_u64()
+                let i1 = m.indices[3 * t + 1].to_u64()
+                let i2 = m.indices[3 * t + 2].to_u64()
+                let p0 = m.positions[i0]
+                let p1 = m.positions[i1]
+                let p2 = m.positions[i2]
+                acc[i0] = acc[i0].add(p1).add(p2)
+                cnt[i0] = cnt[i0] + 2.0
+                acc[i1] = acc[i1].add(p0).add(p2)
+                cnt[i1] = cnt[i1] + 2.0
+                acc[i2] = acc[i2].add(p0).add(p1)
+                cnt[i2] = cnt[i2] + 2.0
+            }
+            for i in 0..n {
+                if cnt[i] > 0.5 {
+                    let w = smoothstep(0.09, 0.26, m.positions[i].y) * factor
+                    if w != 0.0 {
+                        let avg = acc[i].mul(1.0 / cnt[i])
+                        m.positions[i] = m.positions[i].add(avg.sub(m.positions[i]).mul(w))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Replace vertex normals with normalized central-difference field gradients,
+/// falling back to the area-weighted triangle normal where the gradient vanishes.
+pub fn apply_field_normals(mut m: Mesh, field: Field, eps_in: f32) {
+    recompute_normals(mut m)
+    let eps = maxf(eps_in, 1.0e-5)
+    let inv2 = 0.5 / eps
+    for i in 0..m.positions.len() {
+        let p = m.positions[i]
+        let gx = (field_eval(field, v3(p.x + eps, p.y, p.z)) - field_eval(field, v3(p.x - eps, p.y, p.z))) * inv2
+        let gy = (field_eval(field, v3(p.x, p.y + eps, p.z)) - field_eval(field, v3(p.x, p.y - eps, p.z))) * inv2
+        let gz = (field_eval(field, v3(p.x, p.y, p.z + eps)) - field_eval(field, v3(p.x, p.y, p.z - eps))) * inv2
+        let g = v3(gx, gy, gz)
+        let l = g.length()
+        if std.f32.is_finite(l) && l > 1.0e-9 {
+            m.normals[i] = g.mul(1.0 / l)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// High-level field -> mesh
+// ---------------------------------------------------------------------------
+
+/// Sample `field` on a uniform grid strictly containing its AABB, then extract
+/// one closed indexed isosurface via marching tetrahedra with an edge cache.
+/// Shared edges map to the same vertex id, so welding is exact and topology is
+/// identical across runs. Returns positions, outward normals and indices.
+pub fn mesh_field(field: Field, config: GridConfig) -> Mesh fails { MeshError } {
+    if field.parts.len() == 0 {
+        fail .EmptyField
+    }
+    if !(std.f32.is_finite(config.cell) && config.cell > 1.0e-4)
+        || !(std.f32.is_finite(config.margin) && config.margin >= 0.0)
+        || config.max_tris == 0u32 || config.max_samples == 0u32 || config.smooth_passes > 16u64 {
+        fail .BadInput
+    }
+    let (raw_lo, raw_hi) = field_bounds(field)
+    let m = v3(config.margin, config.margin, config.margin)
+    let lo = raw_lo.sub(m)
+    let hi = raw_hi.add(m)
+    let spanx = hi.x - lo.x
+    let spany = hi.y - lo.y
+    let spanz = hi.z - lo.z
+    if !(std.f32.is_finite(spanx) && std.f32.is_finite(spany) && std.f32.is_finite(spanz)) {
+        fail .NonFinite
+    }
+    let nx = maxf(std.f32.ceil(spanx / config.cell), 1.0).to_u64()
+    let ny = maxf(std.f32.ceil(spany / config.cell), 1.0).to_u64()
+    let nz = maxf(std.f32.ceil(spanz / config.cell), 1.0).to_u64()
+    let sx = nx + 1
+    let sy = ny + 1
+    let sz = nz + 1
+    let total = sx * sy * sz
+    if total > config.max_samples.to_u64() || nx > 4_000_000_000u64 || nz > 4_000_000_000u64 {
+        fail .TooLarge
+    }
+    let step = config.cell
+    let values: Vec<f32> = Vec.with_capacity<f32>(total)
+    for iz in 0..sz {
+        let pz = lo.z + iz.to_f32() * step
+        for iy in 0..sy {
+            let py = lo.y + iy.to_f32() * step
+            for ix in 0..sx {
+                let px = lo.x + ix.to_f32() * step
+                let d = field_eval(field, v3(px, py, pz))
+                if !std.f32.is_finite(d) {
+                    fail .NonFinite
+                }
+                values.push(d)
+            }
+        }
+    }
+    // Boundary must be strictly outside (positive) so the surface is closed.
+    for iz in 0..sz {
+        for iy in 0..sy {
+            for ix in 0..sx {
+                let boundary = ix == 0 || ix + 1 == sx || iy == 0 || iy + 1 == sy || iz == 0 || iz + 1 == sz
+                if boundary && values[(iz * sy + iy) * sx + ix] <= 0.0 {
+                    fail .OpenBoundary
+                }
+            }
+        }
+    }
+    let mesh = march_samples(values.view_of(), config, lo, nx, ny, nz)?
+    smooth_taubin(mut mesh, config.smooth_passes)
+    // The nearest-section oval field is C0 across station ownership changes;
+    // central differences there can pick opposing one-sided frames and show as
+    // stippled highlights. Use the shared, area-weighted mesh one-ring instead.
+    recompute_normals(mut mesh)
+    mesh
+}
+
+// ---------------------------------------------------------------------------
+// Topology helpers
+// ---------------------------------------------------------------------------
+
+/// Signed volume via the divergence theorem (`sum dot(p0, cross(p1,p2)) / 6`).
+/// Positive for outward-CCW closed meshes.
+pub fn mesh_signed_volume(m: Mesh) -> f32 {
+    let vol = 0.0f32
+    let tris = m.indices.len() / 3
+    for t in 0..tris {
+        let p0 = m.positions[m.indices[3 * t].to_u64()]
+        let p1 = m.positions[m.indices[3 * t + 1].to_u64()]
+        let p2 = m.positions[m.indices[3 * t + 2].to_u64()]
+        vol += p0.dot(p1.cross(p2)) / 6.0
+    }
+    vol
+}
+
+/// Every directed edge appears exactly once and its reverse exactly once.
+/// This implies a closed, edge-manifold, consistently outward-wound surface.
+pub fn mesh_watertight(m: Mesh) -> bool {
+    let directed: Map<u64, u32> = Map.new<u64, u32>()
+    let tris = m.indices.len() / 3
+    for t in 0..tris {
+        let a = m.indices[3 * t].to_u64()
+        let b = m.indices[3 * t + 1].to_u64()
+        let c = m.indices[3 * t + 2].to_u64()
+        if a == b || b == c || c == a {
+            return false
+        }
+        let keys: [u64; 3] = [(a << 32) | b, (b << 32) | c, (c << 32) | a]
+        for key in keys {
+            let prev = directed.get_cloned(key) ?? 0u32
+            directed.insert(key, prev + 1u32)
+        }
+    }
+    for key in directed.keys_view() {
+        if (directed.get_cloned(key) ?? 0u32) != 1u32 {
+            return false
+        }
+        let a = key >> 32
+        let b = key & 0xffff_ffffu64
+        let rev = (b << 32) | a
+        if (directed.get_cloned(rev) ?? 0u32) != 1u32 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn uf_find(parent: [u32], x_in: u64) -> u64 {
+    let x = x_in
+    while parent[x].to_u64() != x {
+        x = parent[x].to_u64()
+    }
+    x
+}
+
+priv fn uf_union(mut parent: Vec<u32>, mut size: Vec<u32>, a: u64, b: u64) {
+    let ra = uf_find(parent.view_of(), a)
+    let rb = uf_find(parent.view_of(), b)
+    if ra == rb {
+        return
+    }
+    if size[ra] < size[rb] {
+        parent[ra] = rb.to_u32()
+        size[rb] = size[rb] + size[ra]
+    } else {
+        parent[rb] = ra.to_u32()
+        size[ra] = size[ra] + size[rb]
+    }
+}
+
+/// True when every vertex is referenced and all referenced vertices belong to
+/// one connected component (one continuous organic shell).
+pub fn mesh_connected(m: Mesh) -> bool {
+    let n = m.positions.len()
+    if n == 0 || m.indices.len() == 0 || m.indices.len() % 3 != 0 {
+        return false
+    }
+    let parent: Vec<u32> = Vec.with_capacity<u32>(n)
+    let size: Vec<u32> = Vec.with_capacity<u32>(n)
+    let used: Vec<bool> = Vec.with_capacity<bool>(n)
+    for i in 0..n {
+        parent.push(i.to_u32())
+        size.push(1u32)
+        used.push(false)
+    }
+    let tris = m.indices.len() / 3
+    for t in 0..tris {
+        let a = m.indices[3 * t].to_u64()
+        let b = m.indices[3 * t + 1].to_u64()
+        let c = m.indices[3 * t + 2].to_u64()
+        if a >= n || b >= n || c >= n {
+            return false
+        }
+        used[a] = true
+        used[b] = true
+        used[c] = true
+        uf_union(mut parent, mut size, a, b)
+        uf_union(mut parent, mut size, a, c)
+    }
+    let root = uf_find(parent.view_of(), 0u64)
+    for i in 0..n {
+        if !used[i] {
+            return false
+        }
+        if uf_find(parent.view_of(), i) != root {
+            return false
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Wavefront OBJ export (one object named "body")
+// ---------------------------------------------------------------------------
+
+/// Serialize as Wavefront OBJ: one `o body` object, `v`, `vn` and triangular
+/// `f a//a b//b c//c` faces with 1-based positive indices. Y up, +Z toward head.
+pub fn to_obj(m: Mesh) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("# emberclaw study body\n")
+    out.push_str("# vertices ${m.positions.len()} triangles ${m.indices.len() / 3}\n")
+    out.push_str("o body\n")
+    for p in m.positions {
+        out.push_str("v ${p.x} ${p.y} ${p.z}\n")
+    }
+    let has_normals = m.normals.len() == m.positions.len()
+    if has_normals {
+        for n in m.normals {
+            out.push_str("vn ${n.x} ${n.y} ${n.z}\n")
+        }
+    }
+    let tris = m.indices.len() / 3
+    for t in 0..tris {
+        let a = m.indices[3 * t].to_u64() + 1u64
+        let b = m.indices[3 * t + 1].to_u64() + 1u64
+        let c = m.indices[3 * t + 2].to_u64() + 1u64
+        if has_normals {
+            out.push_str("f ${a}//${a} ${b}//${b} ${c}//${c}\n")
+        } else {
+            out.push_str("f ${a} ${b} ${c}\n")
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Atomically write the OBJ text to `path` through `Fs.write_atomic`: a sibling
+/// exclusive temp file in the same directory is written, closed and renamed
+/// over `path`; any failure unlinks the temp and leaves the previous file intact.
+pub fn write_obj(path: str, m: Mesh) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let payload = to_obj(m)
+    let bytes = std.bytes.of_str(payload)
+    std.sys.Fs.write_atomic(path, bytes.view_of())?
+}
