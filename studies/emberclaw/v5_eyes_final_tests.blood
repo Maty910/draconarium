@@ -24,7 +24,7 @@ test "bilateral spherical cap clears the measured globe and matches aperture" {
             let c = emberclaw.v5_eyes_final.eye_center(side)
             for y in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
                 for closed in [false, true] {
-                    let p = emberclaw.v5_eyes_final.lid_point(side, x, y, closed)
+                    let p = emberclaw.v5_eyes_final.lid_key_point(side, x, y, if closed { 1.0 } else { 0.0 })
                     let radial = p.sub(c).length()
                     assert radial >= 0.1349 && radial <= 0.1351
                     assert radial >= 0.132 + 0.003 - 1.0e-5
@@ -38,22 +38,22 @@ test "open and closed casquettes use the same bilateral topology" {
     assert emberclaw.v5_eyes_final.lid_vertex_count() == 1058u64
     assert emberclaw.v5_eyes_final.lid_face_count() == 1936u64
     for side in [1.0f32, -1.0] {
-        let open_n = emberclaw.v5_eyes_final.lid_normal(side, 0.0, 0.5, false)
-        let close_n = emberclaw.v5_eyes_final.lid_normal(side, 0.0, 0.5, true)
+        let open_n = emberclaw.v5_eyes_final.lid_key_normal(side, 0.0, 0.5, 0.0)
+        let close_n = emberclaw.v5_eyes_final.lid_key_normal(side, 0.0, 0.5, 1.0)
         assert open_n.length() > 0.999
         assert close_n.length() > 0.999
-        assert emberclaw.v5_eyes_final.lid_point(side, 0.0, 0.5, false)
-            .sub(emberclaw.v5_eyes_final.lid_point(side, 0.0, 0.5, true)).length() > 0.06
+        assert emberclaw.v5_eyes_final.lid_key_point(side, 0.0, 0.5, 0.0)
+            .sub(emberclaw.v5_eyes_final.lid_key_point(side, 0.0, 0.5, 1.0)).length() > 0.06
     }
 }
 
-test "half blink is projected onto the same real-radius spherical shell" {
+test "half blink key lies on the slightly larger intermediate sphere (+8.5 mm)" {
     for side in [1.0f32, -1.0] {
         for x in [-0.10f32, -0.05, 0.0, 0.05, 0.10] {
             for y in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
                 let p = emberclaw.v5_eyes_final.blink_lid_point(side, x, y, 0.5)
                 let radial = p.sub(emberclaw.v5_eyes_final.eye_center(side)).length()
-                assert radial >= 0.1349 && radial <= 0.1351
+                assert radial >= 0.1434 && radial <= 0.1436
             }
         }
     }
@@ -62,7 +62,7 @@ test "half blink is projected onto the same real-radius spherical shell" {
 test "both lateral ends continue behind the spherical orbit" {
     for side in [1.0f32, -1.0] {
         for x in [-0.108f32, 0.108] {
-            let p = emberclaw.v5_eyes_final.lid_point(side, x, 0.5, true)
+            let p = emberclaw.v5_eyes_final.lid_key_point(side, x, 0.5, 1.0)
             let depth = p.sub(emberclaw.v5_eyes_final.eye_center(side))
                 .dot(emberclaw.v5_eyes_final.common_frame().2)
             assert depth < 0.0
@@ -96,9 +96,100 @@ test "I eye center is preserved while both corneas aim to a single distant focus
             emberclaw.v3(0.03347230, 1.18595609, 1.12865476)
         }
         let new_center = emberclaw.v5_eyes_final.eye_center(side)
-        let expected = old_center.add(emberclaw.v3(0.713983, -0.170518, 0.679082).unit().mul(0.065))
+        let expected = old_center.add(emberclaw.v3(0.713983, -0.170518, 0.679082).unit().mul(
+            emberclaw.v5_eyes_final.eye_depth()))
         assert new_center.sub(expected).length() < 1.0e-5
         let aim = focus.sub(new_center).unit()
-        assert emberclaw.v5_eyes_final.gaze_direction(side).sub(aim).length() < 1.0e-5
+        let tilt = emberclaw.v5_eyes_final.gaze_direction(side).dot(aim)
+        assert tilt > 0.93 && tilt < 0.9995
+    }
+}
+
+test "sunk globe: seat shared with the head orbit and well behind the old 65 mm shift" {
+    assert emberclaw.v5_eyes_final.eye_depth() < 0.0
+    assert emberclaw.v5_eyes_final.eye_depth() == emberclaw.v5_head.seat_depth()
+    // head seat sphere hugs the iris sphere within 1-2 mm
+    let gap = emberclaw.v5_head.seat_radius() - emberclaw.v5_eyes_final.iris_radius()
+    assert gap > 0.0005 && gap < 0.0020
+    // apex of the visible surface (from the source center) stays well under the old 0.177
+    assert emberclaw.v5_eyes_final.eye_depth() + emberclaw.v5_eyes_final.iris_radius() < 0.125
+}
+
+test "pupil is a vertical oval that stays well inside the iris sphere cap" {
+    let pi = 3.14159265
+    let w = emberclaw.v5_eyes_final.pupil_edge_angle(0.0)
+    let h = emberclaw.v5_eyes_final.pupil_edge_angle(pi * 0.5)
+    assert h > w * 1.2
+    assert h < 0.45 && w > 0.12
+    // diagonal edge lies between the axes
+    let d = emberclaw.v5_eyes_final.pupil_edge_angle(pi * 0.25)
+    assert d > w && d < h
+}
+
+test "iris shape lies exactly on the iris sphere and covers a full hemisphere and more" {
+    let r = emberclaw.v5_eyes_final.iris_radius()
+    let f = emberclaw.v5_eyes_final.common_frame()
+    for angle in [0.0f32, 0.3, 0.7, 1.1, 1.39] {
+        let q = f.2.mul(std.f32.cos(angle)).add(f.1.mul(std.f32.sin(angle))).mul(0.12)
+        let s = emberclaw.v5_eyes_final.eye_shape(q, false)
+        assert (s.0.length() - r).abs() < 1.0e-5
+        assert (s.1.length() - 1.0).abs() < 1.0e-5
+    }
+    // source cap edge (about 80 degrees) is stretched past 100 degrees
+    let edge = f.2.mul(std.f32.cos(1.39)).add(f.1.mul(std.f32.sin(1.39))).mul(0.12)
+    let s = emberclaw.v5_eyes_final.eye_shape(edge, false)
+    assert s.0.unit().dot(f.2) < -0.1
+}
+
+test "pupil dome sits 0.7 mm over the iris; the rest of the dark globe is under it" {
+    let f = emberclaw.v5_eyes_final.common_frame()
+    let r = emberclaw.v5_eyes_final.iris_radius()
+    let lift = emberclaw.v5_eyes_final.pupil_lift()
+    let front = f.2.mul(0.1)
+    let dome = emberclaw.v5_eyes_final.eye_shape(front, true)
+    assert (dome.0.length() - (r + lift)).abs() < 1.0e-5
+    for angle in [0.9f32, 1.5, 2.4, 3.0] {
+        let q = f.2.mul(std.f32.cos(angle)).add(f.3.mul(std.f32.sin(angle))).mul(0.12)
+        let hidden = emberclaw.v5_eyes_final.eye_shape(q, true)
+        assert hidden.0.length() < r - 0.004
+    }
+}
+
+test "blink ramp: every vertex stays outside the iris sphere at every linear mix" {
+    let r = emberclaw.v5_eyes_final.iris_radius() + 0.0020
+    for side in [1.0f32, -1.0] {
+        let c = emberclaw.v5_eyes_final.eye_center(side)
+        for xi in 0..9u64 {
+            let x = -0.108 + 0.027 * xi.to_f32()
+            for yi in 0..5u64 {
+                let y = yi.to_f32() / 4.0
+                for bi in 0..101u64 {
+                    let p = emberclaw.v5_eyes_final.blink_lid_point(side, x, y, bi.to_f32() / 100.0)
+                    assert p.sub(c).length() >= r
+                }
+            }
+        }
+    }
+}
+
+test "blink ramp: the lid edge advances monotonically and eyes are mirror-consistent" {
+    let side_r = 1.0f32
+    let up = emberclaw.v5_eyes_final.common_frame().3
+    let last = 10.0f32
+    let prev = 10.0f32
+    for bi in 0..41u64 {
+        let p = emberclaw.v5_eyes_final.blink_lid_point(side_r, 0.0, 0.0, bi.to_f32() / 40.0)
+        let h = p.sub(emberclaw.v5_eyes_final.eye_center(side_r)).dot(up)
+        assert h <= prev + 1.0e-6
+        prev = h
+        last = h
+    }
+    assert last < -0.09
+    // both eyes: identical edge height relative to their own center
+    for bi in 0..9u64 {
+        let b = bi.to_f32() / 8.0
+        let hr = emberclaw.v5_eyes_final.blink_lid_point(1.0, 0.03, 0.0, b).sub(emberclaw.v5_eyes_final.eye_center(1.0)).dot(up)
+        let hl = emberclaw.v5_eyes_final.blink_lid_point(-1.0, 0.03, 0.0, b).sub(emberclaw.v5_eyes_final.eye_center(-1.0)).dot(up)
+        assert (hr - hl).abs() < 1.0e-6
     }
 }
