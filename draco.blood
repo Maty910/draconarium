@@ -1,0 +1,151 @@
+/// Deterministic dragon traits derived from a name (lineage 1).
+namespace draconarium.draco
+
+pub const LINEAGE: u64 = 1
+pub const AXIS_COUNT: u64 = 8
+pub const COMBINATIONS: u64 = 307_200
+
+@derive(Copy, Eq, Show)
+pub enum Pose { Rampant, Volant, Sejant, Dormant, Passant }
+
+@derive(Copy, Eq, Show)
+pub enum Head { Horned, Antlered, Crested, Frilled }
+
+@derive(Copy, Eq, Show)
+pub enum Wings { Bat, Feathered, Fin, Ribbon }
+
+@derive(Copy, Eq, Show)
+pub enum Tail { Spade, Club, Coil, Fan, Whip }
+
+@derive(Copy, Eq, Show)
+pub enum Dorsum { Smooth, Ridge, Sail, Quills }
+
+@derive(Copy, Eq, Show)
+pub enum Integument { Scutes, Pebbled, Serpentine, Tessellated }
+
+@derive(Copy, Eq, Show)
+pub enum Skin { Scaled, Metal, Enamel, Ember, Frost, Storm }
+
+@derive(Copy, Eq, Show)
+pub enum Tincture { Gold, Silver, Crimson, Cobalt, Viridian, Obsidian, Amethyst, Copper }
+
+@derive(Copy, Eq, Show)
+pub struct Traits {
+    pub lineage: u64,
+    pub pose: Pose,
+    pub head: Head,
+    pub wings: Wings,
+    pub tail: Tail,
+    pub dorsum: Dorsum,
+    pub integument: Integument,
+    pub skin: Skin,
+    pub tincture: Tincture,
+}
+
+priv fn axis_word(d: [u8; 32], axis: u64) -> u64 {
+    let at: u64 = axis * 4
+    (d[at].to_u64() << 24)
+        | (d[at + 1].to_u64() << 16)
+        | (d[at + 2].to_u64() << 8)
+        | d[at + 3].to_u64()
+}
+
+priv fn axis_index(word: u64, variants: u64) -> u64 {
+    (word * variants) >> 32
+}
+
+priv fn pose_at(i: u64) -> Pose {
+    match i {
+        0 => .Rampant,
+        1 => .Volant,
+        2 => .Sejant,
+        3 => .Dormant,
+        _ => .Passant,
+    }
+}
+
+priv fn head_at(i: u64) -> Head {
+    match i {
+        0 => .Horned,
+        1 => .Antlered,
+        2 => .Crested,
+        _ => .Frilled,
+    }
+}
+
+priv fn wings_at(i: u64) -> Wings {
+    match i {
+        0 => .Bat,
+        1 => .Feathered,
+        2 => .Fin,
+        _ => .Ribbon,
+    }
+}
+
+priv fn tail_at(i: u64) -> Tail {
+    match i {
+        0 => .Spade,
+        1 => .Club,
+        2 => .Coil,
+        3 => .Fan,
+        _ => .Whip,
+    }
+}
+
+priv fn dorsum_at(i: u64) -> Dorsum {
+    match i {
+        0 => .Smooth,
+        1 => .Ridge,
+        2 => .Sail,
+        _ => .Quills,
+    }
+}
+
+priv fn integument_at(i: u64) -> Integument {
+    match i {
+        0 => .Scutes,
+        1 => .Pebbled,
+        2 => .Serpentine,
+        _ => .Tessellated,
+    }
+}
+
+priv fn skin_at(i: u64) -> Skin {
+    match i {
+        0 => .Scaled,
+        1 => .Metal,
+        2 => .Enamel,
+        3 => .Ember,
+        4 => .Frost,
+        _ => .Storm,
+    }
+}
+
+priv fn tincture_at(i: u64) -> Tincture {
+    match i {
+        0 => .Gold,
+        1 => .Silver,
+        2 => .Crimson,
+        3 => .Cobalt,
+        4 => .Viridian,
+        5 => .Obsidian,
+        6 => .Amethyst,
+        _ => .Copper,
+    }
+}
+
+/// Total and pure: no `fails`, no `needs`. Every `str` is valid input, including empty.
+pub fn traits(name: str) -> Traits {
+    let d: [u8; 32] = std.crypto.sha256(name)
+    Traits {
+        lineage: LINEAGE,
+        pose: pose_at(axis_index(axis_word(d, 0), 5)),
+        head: head_at(axis_index(axis_word(d, 1), 4)),
+        wings: wings_at(axis_index(axis_word(d, 2), 4)),
+        tail: tail_at(axis_index(axis_word(d, 3), 5)),
+        dorsum: dorsum_at(axis_index(axis_word(d, 4), 4)),
+        integument: integument_at(axis_index(axis_word(d, 5), 4)),
+        skin: skin_at(axis_index(axis_word(d, 6), 6)),
+        tincture: tincture_at(axis_index(axis_word(d, 7), 8)),
+    }
+}
