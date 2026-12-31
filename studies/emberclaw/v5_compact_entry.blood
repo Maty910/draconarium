@@ -1,0 +1,79 @@
+/// One-pass V5 family compaction. Usage:
+/// blood run emberclaw.v5_compact_entry.main -- BODY_IN PARTS_IN OUTPUT_DIR
+namespace emberclaw.v5_compact_entry
+
+priv fn read(path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("v5 compact: cannot read ${path}")
+            Vec.new<u8>()
+        }
+    }
+}
+
+pub fn run(body_in: str, parts_in: str, out_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let body = read(body_in)
+    let parts = read(parts_in)
+    if body.is_empty() || parts.is_empty() {
+        std.sys.Stdio.eprintln("v5 compact: input is missing or empty")
+        return 1u8
+    }
+    if !emberclaw.v5_compact.valid_indices(body.view_of())
+        || emberclaw.v5_compact.visible_head_count(parts.view_of()) != 1u64
+        || emberclaw.v5_compact.visible_group_count(parts.view_of()) != 32u64
+        || !emberclaw.v5_compact.valid_indices(parts.view_of()) {
+        std.sys.Stdio.eprintln("v5 compact: input family must have one indexed head and 32 visible groups")
+        return 1u8
+    }
+    let made: bool = try {
+        std.sys.Fs.make_dir_all(out_dir)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !made {
+        std.sys.Stdio.eprintln("v5 compact: cannot create ${out_dir}")
+        return 1u8
+    }
+    let body_out = emberclaw.v5_compact.adapt_obj(body.view_of())
+    let parts_out = emberclaw.v5_compact.adapt_obj(parts.view_of())
+    if !emberclaw.v5_haunch.topology_preserved(body.view_of(), body_out.view_of())
+        || !emberclaw.v5_compact.family_valid(parts.view_of(), parts_out.view_of()) {
+        std.sys.Stdio.eprintln("v5 compact: topology, indices, head or group validation failed")
+        return 1u8
+    }
+    let body_path = std.path.join(out_dir, "body.obj")
+    let parts_path = std.path.join(out_dir, "emberclaw.obj")
+    let body_ok: bool = try {
+        std.sys.Fs.write_atomic(body_path, body_out.view_of())?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !body_ok {
+        std.sys.Stdio.eprintln("v5 compact: cannot write ${body_path}")
+        return 1u8
+    }
+    let parts_ok: bool = try {
+        std.sys.Fs.write_atomic(parts_path, parts_out.view_of())?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !parts_ok {
+        std.sys.Stdio.eprintln("v5 compact: cannot write ${parts_path}")
+        return 1u8
+    }
+    let metrics = emberclaw.v5_compact.distance_metrics()
+    std.sys.Stdio.write_out(
+        "wrote ${body_path} and ${parts_path}; neck-hip ${metrics.0}m -> ${metrics.1}m (${metrics.2 * 100.0}% shorter); hind legs shifted forward and 40 mm inward, claws retain ground height\n"
+    ) catch { e => { let _ = e } }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 3u64 {
+            std.sys.Stdio.eprintln("usage: blood run v5_compact_entry.blood -- BODY_IN PARTS_IN OUTPUT_DIR")
+            return 2u8
+        }
+        run(args[0].clone(), args[1].clone(), args[2].clone())
+    }
+}
