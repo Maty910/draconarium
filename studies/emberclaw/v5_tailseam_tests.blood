@@ -1,0 +1,170 @@
+namespace emberclaw.v5_tailseam_tests
+
+/// A big wall at radius 0.5 around (0,0) spanning z in [-1,1], as a triangle soup.
+priv fn wall() -> Vec<emberclaw.V3> {
+    let t: Vec<emberclaw.V3> = []
+    // square ring approximated by two vertical quads at x=+-0.5 and y=+-0.5
+    let r = 0.5f32
+    let cy = 0.6f32
+    let corners: [(f32, f32); 5] = [(r, cy + r), (-r, cy + r), (-r, cy - r), (r, cy - r), (r, cy + r)]
+    for i in 0..4u64 {
+        let a = corners[i]
+        let b = corners[i + 1u64]
+        t.push(emberclaw.v3(a.0, a.1, -1.0))
+        t.push(emberclaw.v3(b.0, b.1, -1.0))
+        t.push(emberclaw.v3(b.0, b.1, 1.0))
+        t.push(emberclaw.v3(a.0, a.1, -1.0))
+        t.push(emberclaw.v3(b.0, b.1, 1.0))
+        t.push(emberclaw.v3(a.0, a.1, 1.0))
+    }
+    t
+}
+
+/// 21 rings x 16 verts of radius `r` around (0, 0.6), z = -0.4 - 0.02 j, + 2 poles.
+priv fn tube(r: f32) -> Vec<emberclaw.V3> {
+    let v: Vec<emberclaw.V3> = []
+    for j in 0..21u64 {
+        for k in 0..16u64 {
+            let a = 6.2831855 * k.to_f32() / 16.0
+            v.push(emberclaw.v3(r * std.f32.cos(a), 0.6 + r * std.f32.sin(a), -0.4 - 0.02 * j.to_f32()))
+        }
+    }
+    v.push(emberclaw.v3(0.0, 0.6, -0.4))
+    v.push(emberclaw.v3(0.0, 0.6, -0.96))
+    v
+}
+
+test "outer_radius measures the wall along a ray and misses outside the slab" {
+    let w = wall()
+    let r = emberclaw.v5_tailseam.outer_radius(w, 0.0, 0.6, 1.0, 0.0, 0.0)
+    assert std.f32.abs(r - 0.5) < 1.0e-4
+    let d = emberclaw.v5_tailseam.outer_radius(w, 0.0, 0.6, 0.0, 1.0, 0.0)
+    assert std.f32.abs(d - 0.5) < 1.0e-4
+    assert emberclaw.v5_tailseam.outer_radius(w, 0.0, 0.6, 1.0, 0.0, 3.0) == 0.0
+}
+
+test "root rings sink below the surface and ring RAMP_RINGS on is untouched" {
+    let tail = tube(0.7)
+    let out = emberclaw.v5_tailseam.adjust(tail, wall(), [])
+    // ring 0 (x axis direction k=0): hugs the wall minus SINK (0.5 - 0.006)
+    assert std.f32.abs(out[0].x - (0.5 - emberclaw.v5_tailseam.SINK)) < 2.0e-3
+    // z never changes anywhere
+    for i in 0..tail.len() { assert out[i].z == tail[i].z }
+    // ring >= RAMP_RINGS identical
+    for i in (emberclaw.v5_tailseam.RAMP_RINGS * 16u64)..tail.len() {
+        assert out[i].x == tail[i].x && out[i].y == tail[i].y
+    }
+    // monotone: radius grows ring by ring (no step, no dip)
+    let prev = 0.0f32
+    for j in 0..emberclaw.v5_tailseam.RAMP_RINGS {
+        let r = std.f32.abs(out[j * 16u64].x)
+        assert r >= prev - 1.0e-5
+        prev = r
+    }
+}
+
+test "a tail already inside the surface is not changed" {
+    let tail = tube(0.3)
+    let out = emberclaw.v5_tailseam.adjust(tail, wall(), [])
+    for i in 0..tail.len() { assert std.f32.abs(out[i].x - tail[i].x) < 1.0e-5 && std.f32.abs(out[i].y - tail[i].y) < 1.0e-5 }
+}
+
+test "unexpected layout is returned unchanged" {
+    let few: Vec<emberclaw.V3> = [emberclaw.v3(1.0, 2.0, 3.0)]
+    let out = emberclaw.v5_tailseam.adjust(few, wall(), [])
+    assert out.len() == 1u64 && out[0].x == 1.0
+}
+
+test "ring weights ease from 0 to 1 over the ramp" {
+    assert emberclaw.v5_tailseam.ring_weight(0u64) == 0.0
+    assert emberclaw.v5_tailseam.ring_weight(emberclaw.v5_tailseam.RAMP_RINGS) == 1.0
+    let a = emberclaw.v5_tailseam.ring_weight(1u64)
+    let b = emberclaw.v5_tailseam.ring_weight(2u64)
+    assert a > 0.0 && b > a && b < 1.0
+}
+
+test "OBJ pass rewrites only tail_0 positions/normals and keeps faces and other groups" {
+    let input = "o body\nv 0.5 0.6 -0.5\nv -0.5 0.6 -0.5\nv 0.0 0.6 0.5\nvn 0 1 0\nvn 0 1 0\nvn 0 1 0\nf 1//1 2//2 3//3\no tail_0\nv 0.7 0.6 -0.4\nvn 1 0 0\nf 4//4 4//4 4//4\no head\nv 0.1 1.0 0.8\nvn 0 1 0\nf 5//5 5//5 5//5\n"
+    let src = std.bytes.of_str(input)
+    let out = emberclaw.v5_tailseam.rewrite(src.view_of(), "tail_0", [emberclaw.v3(0.1, 0.2, 0.3)], [emberclaw.v3(0.0, 0.0, 1.0)])
+    let s = out.to_str() ?? ""
+    assert s.contains("v 0.1 0.2 0.3")
+    assert s.contains("vn 0.0 0.0 1.0")
+    assert !s.contains("v 0.7 0.6 -0.4")
+    assert s.contains("v 0.1 1.0 0.8") && s.contains("v 0.5 0.6 -0.5")
+    assert emberclaw.v5_haunch.topology_preserved(src.view_of(), out.view_of())
+}
+
+test "scan reads tail_0 data and slab reference triangles" {
+    let input = "o body\nv 0.5 0.6 -0.5\nv -0.5 0.6 -0.5\nv 0.0 0.6 -0.45\nvn 0 1 0\nf 1//1 2//1 3//1\no tail_0\nv 0.7 0.6 -0.4\nv 0.7 0.7 -0.4\nv 0.6 0.6 -0.4\nvn 1 0 0\nvn 1 0 0\nvn 1 0 0\nf 4//1 5//2 6//3\n"
+    let src = std.bytes.of_str(input)
+    let sc = emberclaw.v5_tailseam.scan(src.view_of(), "tail_0", ["body"], -0.8, -0.3)
+    assert sc.tail_pos.len() == 3u64 && sc.tail_nrm.len() == 3u64
+    assert sc.tail_faces.len() == 3u64 && sc.tail_faces[0] == 0u64 && sc.tail_faces[2] == 2u64
+    assert sc.ref_tris.len() == 3u64
+}
+
+test "rear rim welds onto tail_1's first ring and the rest of the tail is untouched" {
+    let tail = tube(0.3)
+    // tail_1 first ring: same circle, slid back 0.02 and down 0.012 (dorsal wedge) at the top
+    let joint: Vec<emberclaw.V3> = []
+    for k in 0..16u64 {
+        let p = tail[20u64 * 16u64 + k]
+        joint.push(emberclaw.v3(p.x, p.y - 0.012, p.z - 0.02))
+    }
+    let out = emberclaw.v5_tailseam.adjust(tail, [], joint)
+    // rim ring coincides with the joint ring
+    for k in 0..16u64 {
+        let q = out[20u64 * 16u64 + k]
+        let t = joint[k]
+        assert std.f32.abs(q.x - t.x) < 1.0e-5 && std.f32.abs(q.y - t.y) < 1.0e-5 && std.f32.abs(q.z - t.z) < 1.0e-5
+    }
+    // rings outside the rear ramp are identical
+    for i in 0..(15u64 * 16u64) { assert out[i].x == tail[i].x && out[i].y == tail[i].y && out[i].z == tail[i].z }
+    // rear cap pole follows the rim centroid
+    let pole = out[337u64]
+    assert std.f32.abs(pole.z - (tail[20u64 * 16u64].z - 0.02)) < 1.0e-4
+    // displacement eases in monotonically toward the rim
+    let prev = 0.0f32
+    for j in 15..21u64 {
+        let moved = tail[j * 16u64].z - out[j * 16u64].z
+        assert moved >= prev - 1.0e-6
+        prev = moved
+    }
+}
+
+test "ring_blend is 1 in the free middle and 0 on both end rings" {
+    assert emberclaw.v5_tailseam.ring_blend(0u64) == 0.0
+    assert emberclaw.v5_tailseam.ring_blend(20u64) == 0.0
+    assert emberclaw.v5_tailseam.ring_blend(10u64) == 1.0
+}
+
+test "welded rim takes tail_1's normals" {
+    let tail = tube(0.3)
+    let joint: Vec<emberclaw.V3> = []
+    let jn: Vec<emberclaw.V3> = []
+    for k in 0..16u64 {
+        joint.push(tail[20u64 * 16u64 + k])
+        jn.push(emberclaw.v3(0.0, 0.0, -1.0))
+    }
+    let old: Vec<emberclaw.V3> = []
+    for _i in 0..338u64 { old.push(emberclaw.v3(1.0, 0.0, 0.0)) }
+    let n = emberclaw.v5_tailseam.adjust_normals(old, tail, [], joint, jn)
+    assert n[20u64 * 16u64].z == -1.0
+    assert n[10u64 * 16u64].x == 1.0
+}
+
+test "tail channel moves a welded rim and tail_1 identically at tail=+-1 (no gap) and leaves the root still" {
+    for s in 0..2u64 {
+        let amp = if s == 0u64 { 1.0f32 } else { -1.0f32 }
+        let c = emberclaw.v5_motion.Controls { breath: 0.0, neck: 0.0, load: 0.0, settle: 0.0, tail: amp }
+        // same rest position in tail_0's rim ring and tail_1's first ring (welded) => same delta
+        let rim = emberclaw.v3(0.05, 0.74, -0.83)
+        let a = emberclaw.v5_motion.group_delta("tail_0", rim, c)
+        let b = emberclaw.v5_motion.group_delta("tail_1", rim, c)
+        assert a.sub(b).length() == 0.0
+        // the seam ramp (z >= -0.58) never moves with the tail channel
+        let root = emberclaw.v3(0.1, 0.70, -0.50)
+        assert emberclaw.v5_motion.group_delta("tail_0", root, c).length() == 0.0
+    }
+}
