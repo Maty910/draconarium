@@ -1,0 +1,514 @@
+/// Emberclaw "pro look" — production look-dev materials for Baku/Cycles.
+///
+/// Reusable module: `apply(s, objects)` builds every material on a fresh scene
+/// and dresses the 32 fixed groups + `body` by OBJECT NAME ONLY (exact group
+/// names, importer suffixes `.001` tolerated, substring fallback). Same shape
+/// as `copper.apply` (returns a `Palette` that exposes `.studio`), so a scene
+/// swaps one call:
+///   let palette = draconarium.studies.baku.pro.apply(s, base)?
+///   draconarium.studies.baku.pro.add_pupil_lights(s)?      // optional, see doc
+/// and may then call `add_studio_lights(s, target, radius)` for the key/rim rig.
+///
+/// Look: copper skin with a value hierarchy driven by the world normal (dorsal
+/// deep red -> warm flanks -> pale ventral), Pebbled micro-relief on body/head
+/// and Scaled (voronoi edge plates) on dorsal/legs/tail, warm ivory ventral
+/// plates, thin darker translucent membrane (translucent BSDF blended into the
+/// Principled surface so it glows warm against the rim), keratin horns/claws
+/// with a dark base -> pale tip gradient, jade iris with limbal ring and a
+/// glossy cornea coat. Pupils are byte-identical to copper.make_materials.
+///
+/// Everything is procedural in OBJECT space (rigid with the object), no images.
+namespace draconarium.studies.baku.pro
+
+@derive(Copy)
+pub struct Palette {
+    pub body: baku.Mat
+    pub head: baku.Mat
+    pub lids: baku.Mat
+    pub limb: baku.Mat
+    pub plate: baku.Mat
+    pub scute: baku.Mat
+    pub membrane: baku.Mat
+    pub bone: baku.Mat
+    pub horn: baku.Mat
+    pub claw: baku.Mat
+    pub tooth: baku.Mat
+    pub iris: baku.Mat
+    pub pupil: baku.Mat
+    pub studio: baku.Mat
+}
+
+// ---------------------------------------------------------------- palette --
+// sRGB authoring values. Value hierarchy: dorsal < flank < belly.
+priv fn c_dorsal() -> [f32; 3] { baku.srgb(0.40, 0.14, 0.06) }
+priv fn c_upper() -> [f32; 3] { baku.srgb(0.64, 0.29, 0.11) }
+priv fn c_flank() -> [f32; 3] { baku.srgb(0.80, 0.45, 0.22) }
+priv fn c_under() -> [f32; 3] { baku.srgb(0.88, 0.62, 0.40) }
+priv fn c_belly() -> [f32; 3] { baku.srgb(0.94, 0.80, 0.62) }
+
+priv fn rgba(c: [f32; 3]) -> [f32; 4] { [c[0], c[1], c[2], 1.0] }
+
+// ---------------------------------------------------------- shader pieces --
+
+/// 0 on the belly .. 1 on the back, from the world normal.
+priv fn top_mask(g: baku.MatGraph, lo: f32, hi: f32) -> baku.ShaderNode needs { baku.Baku } fails { baku.BaError } {
+    let geo = g.geometry()?
+    let d = g.vector_math("dot_product")?
+        .input("vector1", geo, "normal")?
+        .vec("vector2", [0.0, 0.0, 1.0])?
+    g.map_range(lo, hi, 0.0, 1.0, true)?
+        .text("range_type", "smoothstep")?
+        .input("value", d, "value")?
+}
+
+priv fn height_mask(g: baku.MatGraph, coords: baku.ShaderNode, lo: f32, hi: f32) -> baku.ShaderNode needs { baku.Baku } fails { baku.BaError } {
+    let sep = g.node("separate_xyz")?.input("vector", coords, "object")?
+    g.map_range(lo, hi, 0.0, 1.0, true)?
+        .text("range_type", "smoothstep")?
+        .input("value", sep, "z")?
+}
+
+/// Voronoi edge-distance plates ("Scaled"): 0 in the groove, 1 on the plate.
+priv fn scale_plates(g: baku.MatGraph, coords: baku.ShaderNode, scale: f32, groove: f32) -> baku.ShaderNode needs { baku.Baku } fails { baku.BaError } {
+    let v = g.voronoi(scale, "distance_to_edge")?.input("vector", coords, "object")?
+    g.map_range(0.0, groove, 0.0, 1.0, true)?
+        .text("range_type", "smoothstep")?
+        .input("value", v, "distance")?
+}
+
+/// Smooth rounded cells ("Pebbled"): 0 at cell border, 1 at cell centre.
+priv fn pebbles(g: baku.MatGraph, coords: baku.ShaderNode, scale: f32) -> baku.ShaderNode needs { baku.Baku } fails { baku.BaError } {
+    let v = g.voronoi(scale, "f1")?.input("vector", coords, "object")?
+    g.map_range(0.0, 0.62, 1.0, 0.0, true)?
+        .text("range_type", "smoothstep")?
+        .input("value", v, "distance")?
+}
+
+/// Pattern frequency ramp along object-space y (head is at -y): `base * fine` at y0 -> `base` at y1.
+priv fn freq_ramp(g: baku.MatGraph, coords: baku.ShaderNode, base: f32, fine: f32, y0: f32, y1: f32) -> baku.ShaderNode needs { baku.Baku } fails { baku.BaError } {
+    let sep = g.node("separate_xyz")?.input("vector", coords, "object")?
+    g.map_range(y0, y1, base * fine, base, true)?
+        .text("range_type", "smoothstep")?
+        .input("value", sep, "y")?
+}
+
+priv fn y_ramp(g: baku.MatGraph, coords: baku.ShaderNode, y0: f32, y1: f32) -> baku.ShaderNode needs { baku.Baku } fails { baku.BaError } {
+    let sep = g.node("separate_xyz")?.input("vector", coords, "object")?
+    g.map_range(y0, y1, 0.0, 1.0, true)?
+        .text("range_type", "smoothstep")?
+        .input("value", sep, "y")?
+}
+
+/// Copper skin. `scaled` 0..1 = how much of the surface carries Scaled plates
+/// (further gated by the dorsal mask unless `scaled_all`), `pebble` = pebble
+/// bump strength, `plates_scale` voronoi scale of the dorsal plates.
+priv fn make_skin(
+    s: baku.Scene,
+    name: str,
+    scaled: f32,
+    scaled_all: bool,
+    plates_scale: f32,
+    pebble_scale: f32,
+    pebble_str: f32,
+    bias: f32,
+    fine: f32,
+    y0: f32,
+    y1: f32,
+    wy0: f32,
+    wy1: f32,
+    ao_floor: f32,
+    groove_floor: f32,
+) -> baku.Mat needs { baku.Baku } fails { baku.BaError } {
+    let m = s.material(name, baku.Pbr {
+        base_color: c_flank(),
+        roughness: 0.56,
+        metallic: 0.0,
+        ior: 1.45,
+        specular: 0.26,
+        coat: 0.03,
+        coat_roughness: 0.45,
+    })?
+    let g = m.graph()
+    let tc = g.tex_coord()?
+
+    // Value hierarchy: back (1) deep red .. flank warm .. belly pale (0).
+    let top = top_mask(g, -0.55, 0.85)?
+    let hgt = height_mask(g, tc, 0.50, 1.30)?
+    // 70% normal, 30% height so the spine stays dark even on curved parts.
+    let t_n = g.math("multiply")?.float("value1", 0.72)?.input("value2", top, "result")?
+    let t_h = g.math("multiply")?.float("value1", 0.28)?.input("value2", hgt, "result")?
+    let t_s = g.math("add")?.input("value1", t_n, "value")?.input("value2", t_h, "value")?
+    let tone = g.math("add")?.input("value1", t_s, "value")?.float("value2", bias)?
+    let ramp = g.color_ramp([
+        baku.RampStop { pos: 0.0, color: rgba(c_belly()) },
+        baku.RampStop { pos: 0.07, color: rgba(c_under()) },
+        baku.RampStop { pos: 0.40, color: rgba(c_flank()) },
+        baku.RampStop { pos: 0.70, color: rgba(c_upper()) },
+        baku.RampStop { pos: 1.0, color: rgba(c_dorsal()) },
+    ])?.input("fac", tone, "value")?
+
+    // Large tonal mottling (very subtle) so the surface is never flat.
+    let mott = g.noise(3.0, 3.0, 0.55)?.input("vector", tc, "object")?
+    let mott_f = g.map_range(0.30, 0.70, 0.90, 1.08, true)?.input("value", mott, "fac")?
+    let toned = g.vector_math("scale")?.input("vector1", ramp, "color")?.input("scale", mott_f, "result")?
+
+    // Micro relief.
+    let pf = freq_ramp(g, tc, pebble_scale, fine, y0, y1)?
+    let pv = g.voronoi(1.0, "f1")?.input("vector", tc, "object")?.input("scale", pf, "result")?
+    let peb = g.map_range(0.0, 0.62, 1.0, 0.0, true)?.text("range_type", "smoothstep")?.input("value", pv, "distance")?
+    let sf = freq_ramp(g, tc, plates_scale, fine, y0, y1)?
+    let sv = g.voronoi(1.0, "distance_to_edge")?.input("vector", tc, "object")?.input("scale", sf, "result")?
+    let plates = g.map_range(0.0, 0.22, 0.0, 1.0, true)?.text("range_type", "smoothstep")?.input("value", sv, "distance")?
+    let wy = y_ramp(g, tc, wy0, wy1)?
+    let dorsal_gate = g.map_range(0.25, 0.65, 0.0, 1.0, true)?.input("value", top, "result")?
+    // Legs/tail (`scaled_all`): Scaled everywhere; body/head: dorsal side only.
+    let floor: f32 = if scaled_all { 1.0 } else { 0.0 }
+    let gate = g.map_range(0.0, 1.0, floor, 1.0, true)?.input("value", dorsal_gate, "result")?
+    let sc_w0 = g.math("multiply")?.float("value1", scaled)?.input("value2", gate, "result")?
+    let sc_w = g.math("multiply")?.input("value1", sc_w0, "value")?.input("value2", wy, "result")?
+    // Groove darkening: cavity reads even when the bump is tiny at pet size.
+    let groove = g.map_range(0.0, 1.0, groove_floor, 1.0, true)?.input("value", plates, "result")?
+    let groove_w = g.math("subtract")?.float("value1", 1.0)?.input("value2", sc_w, "value")?
+    let groove_mix = g.math("multiply")?.input("value1", sc_w, "value")?.input("value2", groove, "result")?
+    let groove_sum = g.math("add")?.input("value1", groove_mix, "value")?.input("value2", groove_w, "value")?
+    let aoc = g.ao(0.06, 6)?
+    let ao_k = g.map_range(0.0, 1.0, ao_floor, 1.0, true)?.input("value", aoc, "ao")?
+    let shade = g.math("multiply")?.input("value1", groove_sum, "value")?.input("value2", ao_k, "result")?
+    let col = g.vector_math("scale")?.input("vector1", toned, "vector")?.input("scale", shade, "value")?
+
+    let b_peb = g.bump(pebble_str, 0.0022)?.input("height", peb, "result")?
+    let b_sc = g.bump(0.5, 0.0028)?.input("height", plates, "result")?
+        .input("strength", sc_w, "value")?
+        .input("normal", b_peb, "normal")?
+
+    // Roughness: plates slightly glossier, grooves/belly rougher.
+    let rough = g.map_range(0.0, 1.0, 0.62, 0.54, true)?.input("value", plates, "result")?
+
+    // Grazing warm "subsurface" lift: soft translucent rim on the thin edges.
+    let lw = g.layer_weight(0.35)?
+    let rim = g.map_range(0.55, 1.0, 0.0, 0.35, true)?.input("value", lw, "facing")?
+    let rim_col = g.mix_color("mix", 0.0)?
+        .input("a", col, "vector")?
+        .vec("b", baku.srgb(0.80, 0.40, 0.16))?
+        .input("fac", rim, "result")?
+
+    let _ = g.bsdf()
+        .input("base_color", rim_col, "result")?
+        .input("roughness", rough, "result")?
+        .input("normal", b_sc, "normal")?
+        .float("subsurface_weight", 0.12)?
+        .vec("subsurface_radius", [1.0, 0.35, 0.15])?
+        .float("subsurface_scale", 0.012)?
+    m
+}
+
+/// Warm ivory ventral plates / scutes with per-plate variation + groove edges.
+priv fn make_plates(s: baku.Scene, name: str, warm: bool, scale: f32) -> baku.Mat needs { baku.Baku } fails { baku.BaError } {
+    let m = s.material(name, baku.Pbr {
+        base_color: baku.srgb(0.92, 0.82, 0.64),
+        roughness: 0.52,
+        metallic: 0.0,
+        ior: 1.45,
+        specular: 0.42,
+        coat: 0.08,
+        coat_roughness: 0.38,
+    })?
+    let g = m.graph()
+    let tc = g.tex_coord()?
+    let var = g.noise(scale * 0.25, 2.0, 0.5)?.input("vector", tc, "object")?
+    let c_a: [f32; 3] = if warm { baku.srgb(0.86, 0.66, 0.44) } else { baku.srgb(0.90, 0.80, 0.62) }
+    let c_b: [f32; 3] = if warm { baku.srgb(0.94, 0.80, 0.60) } else { baku.srgb(0.96, 0.89, 0.74) }
+    let tint = g.mix_color("mix", 0.0)?.vec("a", c_a)?.vec("b", c_b)?.input("fac", var, "fac")?
+    let fine = g.noise(scale * 3.0, 3.0, 0.5)?.input("vector", tc, "object")?
+    let aop = g.ao(0.05, 8)?
+    let ao_p = g.map_range(0.0, 1.0, 0.50, 1.0, true)?.input("value", aop, "ao")?
+    let pcol = g.vector_math("scale")?.input("vector1", tint, "result")?.input("scale", ao_p, "result")?
+    let bmp = g.bump(0.25, 0.0015)?.input("height", fine, "fac")?
+    let _ = g.bsdf()
+        .input("base_color", pcol, "vector")?
+        .input("normal", bmp, "normal")?
+        .float("subsurface_weight", 0.10)?
+        .vec("subsurface_radius", [1.0, 0.55, 0.3])?
+        .float("subsurface_scale", 0.01)?
+    m
+}
+
+/// Thin membrane: darker saturated copper-red, translucent warm glow
+/// (translucent BSDF mixed into the Principled surface), darker towards the
+/// trailing edge (distance from the wing root in object space), faint veins.
+priv fn make_membrane(s: baku.Scene, name: str) -> baku.Mat needs { baku.Baku } fails { baku.BaError } {
+    let m = s.material(name, baku.Pbr {
+        base_color: baku.srgb(0.40, 0.11, 0.05),
+        roughness: 0.42,
+        metallic: 0.0,
+        ior: 1.38,
+        specular: 0.35,
+        coat: 0.06,
+        coat_roughness: 0.30,
+    })?
+    let g = m.graph()
+    let tc = g.tex_coord()?
+    let sep = g.node("separate_xyz")?.input("vector", tc, "object")?
+    let ax = g.math("absolute")?.input("value1", sep, "x")?
+    let dx = g.math("subtract")?.input("value1", ax, "value")?.float("value2", 0.42)?
+    let dy = g.math("subtract")?.input("value1", sep, "y")?.float("value2", 0.25)?
+    let dz = g.math("subtract")?.input("value1", sep, "z")?.float("value2", 0.70)?
+    let dx2 = g.math("multiply")?.input("value1", dx, "value")?.input("value2", dx, "value")?
+    let dy2 = g.math("multiply")?.input("value1", dy, "value")?.input("value2", dy, "value")?
+    let dz2 = g.math("multiply")?.input("value1", dz, "value")?.input("value2", dz, "value")?
+    let s1 = g.math("add")?.input("value1", dx2, "value")?.input("value2", dy2, "value")?
+    let s2 = g.math("add")?.input("value1", s1, "value")?.input("value2", dz2, "value")?
+    let dist = g.math("sqrt")?.input("value1", s2, "value")?
+    let edge = g.map_range(0.45, 1.40, 0.0, 1.0, true)?
+        .text("range_type", "smoothstep")?
+        .input("value", dist, "value")?
+
+    // Colour: warm saturated near the bones, deeper red-brown at the trailing edge.
+    let ramp = g.color_ramp([
+        baku.RampStop { pos: 0.0, color: rgba(baku.srgb(0.46, 0.14, 0.05)) },
+        baku.RampStop { pos: 0.55, color: rgba(baku.srgb(0.34, 0.095, 0.04)) },
+        baku.RampStop { pos: 1.0, color: rgba(baku.srgb(0.20, 0.05, 0.03)) },
+    ])?.input("fac", edge, "result")?
+
+    // Veins: voronoi cell edges, dark thin lines.
+    let vein_d = g.voronoi(9.0, "distance_to_edge")?.input("vector", tc, "object")?
+    let vein = g.map_range(0.0, 0.07, 0.0, 1.0, true)?
+        .text("range_type", "smoothstep")?
+        .input("value", vein_d, "distance")?
+    let vein_dark = g.map_range(0.0, 1.0, 0.70, 1.0, true)?.input("value", vein, "result")?
+    let col = g.vector_math("scale")?.input("vector1", ramp, "color")?.input("scale", vein_dark, "result")?
+    let wrink = g.noise(60.0, 2.0, 0.5)?.input("vector", tc, "object")?
+    let bmp = g.bump(0.35, 0.0015)?.input("height", wrink, "fac")?
+
+    let skin = g.bsdf()
+        .input("base_color", col, "vector")?
+        .input("normal", bmp, "normal")?
+        .float("subsurface_weight", 0.0)?
+
+    // Backlit warm glow: translucent BSDF, brighter near the bones.
+    let glow_col = g.mix_color("mix", 0.0)?
+        .vec("a", baku.srgb(0.90, 0.36, 0.09))?
+        .vec("b", baku.srgb(0.55, 0.14, 0.05))?
+        .input("fac", edge, "result")?
+    let glow = g.node("translucent_bsdf")?.input("color", glow_col, "result")?
+    let mix = g.mix_shader(0.22)?
+        .input("closure1", skin, "BSDF")?
+        .input("closure2", glow, "BSDF")?
+    let _ = g.surface(mix, "closure")?
+    m
+}
+
+/// Wing bones / finger phalanges: the skin tone, slightly deeper, with a
+/// little relief so they read as structure under the webbing.
+priv fn make_bone(s: baku.Scene, name: str) -> baku.Mat needs { baku.Baku } fails { baku.BaError } {
+    let m = s.material(name, baku.Pbr {
+        base_color: c_upper(),
+        roughness: 0.50,
+        ior: 1.45,
+        specular: 0.45,
+        coat: 0.10,
+        coat_roughness: 0.34,
+    })?
+    let g = m.graph()
+    let tc = g.tex_coord()?
+    let top = top_mask(g, -0.4, 0.8)?
+    let col = g.mix_color("mix", 0.0)?
+        .vec("a", baku.srgb(0.58, 0.26, 0.12))?
+        .vec("b", baku.srgb(0.36, 0.14, 0.07))?
+        .input("fac", top, "result")?
+    let peb = pebbles(g, tc, 110.0)?
+    let bmp = g.bump(0.4, 0.003)?.input("height", peb, "result")?
+    let _ = g.bsdf()
+        .input("base_color", col, "result")?
+        .input("normal", bmp, "normal")?
+        .float("subsurface_weight", 0.08)?
+        .vec("subsurface_radius", [1.0, 0.35, 0.15])?
+        .float("subsurface_scale", 0.01)?
+    m
+}
+
+/// Keratin: ivory with darker, warmer base and paler tip (object-space height
+/// range lo..hi along `axis`: 2 = z, with `flip` the tip is at low z), fine
+/// longitudinal growth streaks and a glossy coat.
+priv fn make_keratin(s: baku.Scene, name: str, lo: f32, hi: f32, flip: bool, streak_scale: f32) -> baku.Mat needs { baku.Baku } fails { baku.BaError } {
+    let m = s.material(name, baku.Pbr {
+        base_color: baku.srgb(0.90, 0.84, 0.70),
+        roughness: 0.34,
+        metallic: 0.0,
+        ior: 1.52,
+        specular: 0.55,
+        coat: 0.32,
+        coat_roughness: 0.16,
+    })?
+    let g = m.graph()
+    let tc = g.tex_coord()?
+    let sep = g.node("separate_xyz")?.input("vector", tc, "object")?
+    let a: f32 = if flip { hi } else { lo }
+    let b: f32 = if flip { lo } else { hi }
+    let t = g.map_range(a, b, 0.0, 1.0, true)?
+        .text("range_type", "smoothstep")?
+        .input("value", sep, "z")?
+    let ramp = g.color_ramp([
+        baku.RampStop { pos: 0.0, color: rgba(baku.srgb(0.40, 0.27, 0.16)) },
+        baku.RampStop { pos: 0.40, color: rgba(baku.srgb(0.78, 0.65, 0.46)) },
+        baku.RampStop { pos: 1.0, color: rgba(baku.srgb(0.98, 0.94, 0.84)) },
+    ])?.input("fac", t, "result")?
+    let st = g.node("mapping")?
+        .vec("scale", [streak_scale, streak_scale, 1.0])?
+        .input("vector", tc, "object")?
+    let n = g.noise(1.0, 4.0, 0.6)?.input("vector", st, "vector")?
+    let bmp = g.bump(0.35, 0.002)?.input("height", n, "fac")?
+    let _ = g.bsdf()
+        .input("base_color", ramp, "color")?
+        .input("normal", bmp, "normal")?
+        .float("subsurface_weight", 0.18)?
+        .vec("subsurface_radius", [1.0, 0.7, 0.45])?
+        .float("subsurface_scale", 0.01)?
+    m
+}
+
+/// Jade iris with depth: limbal darkening towards the rim (facing falloff),
+/// bright lime-jade towards the pupil, fibrous radial-ish streaks, plus a
+/// glossy cornea coat (coat 1.0, near-mirror) for the catchlight.
+priv fn make_iris(s: baku.Scene, name: str) -> baku.Mat needs { baku.Baku } fails { baku.BaError } {
+    let jade: [f32; 3] = baku.srgb(115.0 / 255.0, 202.0 / 255.0, 159.0 / 255.0)
+    let m = s.material(name, baku.Pbr {
+        base_color: jade,
+        roughness: 0.28,
+        metallic: 0.0,
+        ior: 1.42,
+        specular: 0.5,
+        coat: 1.0,
+        coat_roughness: 0.02,
+        emission: [jade[0] * 0.10, jade[1] * 0.10, jade[2] * 0.10],
+        emission_strength: 1.0,
+    })?
+    let g = m.graph()
+    let tc = g.tex_coord()?
+    let lw = g.layer_weight(0.5)?
+    let ramp = g.color_ramp([
+        baku.RampStop { pos: 0.0, color: rgba(baku.srgb(0.03, 0.22, 0.17)) },
+        baku.RampStop { pos: 0.35, color: rgba(baku.srgb(0.18, 0.55, 0.42)) },
+        baku.RampStop { pos: 0.75, color: rgba(baku.srgb(0.45, 0.84, 0.60)) },
+        baku.RampStop { pos: 1.0, color: rgba(baku.srgb(0.78, 0.92, 0.55)) },
+    ])?.input("fac", lw, "facing")?
+    let fibre = g.noise(70.0, 5.0, 0.7)?.input("vector", tc, "object")?
+    let fib = g.map_range(0.2, 0.8, 0.82, 1.12, true)?.input("value", fibre, "fac")?
+    let col = g.vector_math("scale")?.input("vector1", ramp, "color")?.input("scale", fib, "result")?
+    let bmp = g.bump(0.25, 0.0015)?.input("height", fibre, "fac")?
+    let _ = g.bsdf()
+        .input("base_color", col, "vector")?
+        .input("normal", bmp, "normal")?
+    m
+}
+
+// ----------------------------------------------------------------- build --
+
+pub fn make_materials(s: baku.Scene) -> Palette needs { baku.Baku } fails { baku.BaError } {
+    // args: scaled, scaled_all, plates_scale, pebble_scale, pebble_str, bias, fine, y0, y1, wy0, wy1, ao_floor, groove_floor
+    let body = make_skin(s, "Pro Skin Body", 0.9, false, 38.0, 120.0, 0.30, 0.15, 2.5, -1.10, -0.20, -0.95, -0.40, 0.62, 0.90)?
+    let head = make_skin(s, "Pro Skin Head", 0.5, false, 38.0, 120.0, 0.40, 0.14, 2.5, -1.35, -0.80, -0.95, -0.78, 1.0, 1.0)?
+    let lids = make_skin(s, "Pro Skin Eyelids", 0.0, false, 38.0, 260.0, 0.05, 0.12, 1.0, -1.35, -0.80, -9.0, -8.0, 1.0, 1.0)?
+    let limb = make_skin(s, "Pro Skin Limb Scaled", 1.0, true, 36.0, 130.0, 0.25, 0.20, 1.0, -1.0, -0.5, -9.0, -8.0, 0.62, 0.90)?
+    let plate = make_skin(s, "Pro Skin Thigh Scutes", 0.7, true, 30.0, 110.0, 0.28, 0.12, 1.0, -1.0, -0.5, -9.0, -8.0, 0.62, 0.90)?
+    let scute = make_plates(s, "Pro Ivory Ventral Plates", true, 24.0)?
+    let membrane = make_membrane(s, "Pro Wing Membrane")?
+    let bone = make_bone(s, "Pro Wing Bone")?
+    let horn = make_keratin(s, "Pro Keratin Horn", 1.10, 1.58, false, 6.0)?
+    let claw = make_keratin(s, "Pro Keratin Claw", -0.35, 0.05, true, 10.0)?
+    let tooth = make_keratin(s, "Pro Keratin Tooth", 0.86, 1.18, true, 8.0)?
+    let iris = make_iris(s, "Pro Jade Iris")?
+    // Pupil: identical to copper.make_materials ("Glossy Black Pupil", 101).
+    let pupil = s.material("Pro Glossy Black Pupil", baku.Pbr {
+        base_color: [0.006, 0.005, 0.005],
+        roughness: 0.065,
+        metallic: 0.0,
+        ior: 1.58,
+        specular: 0.5,
+        coat: 1.0,
+        coat_roughness: 0.055,
+    })?
+    let studio = s.material("Pro Studio Graphite", baku.Pbr {
+        base_color: baku.srgb(0.125, 0.137, 0.155),
+        roughness: 0.92,
+        metallic: 0.0,
+        ior: 1.46,
+        specular: 0.5,
+    })?
+    Palette { body, head, lids, limb, plate, scute, membrane, bone, horn, claw, tooth, iris, pupil, studio }
+}
+
+/// Group name, tolerant of importer suffixes (`head.001`).
+priv fn is(n: str, key: str) -> bool {
+    n == key || n.starts_with("${key}.")
+}
+
+pub fn pick_material(n: str, p: Palette) -> baku.Mat {
+    if n.contains("pupil") { return p.pupil }
+    if n.contains("iris") { return p.iris }
+    if is(n, "body") { return p.body }
+    if is(n, "eyelids") { return p.lids }
+    if is(n, "head") || is(n, "jaw") { return p.head }
+    if is(n, "horns") { return p.horn }
+    if n.contains("claws") { return p.claw }
+    if n.contains("teeth") || n.contains("tooth") { return p.tooth }
+    if is(n, "torso_plates") || is(n, "neck_plates") { return p.scute }
+    if is(n, "thigh_scutes") { return p.plate }
+    if n.contains("bones") { return p.bone }
+    if n.contains("membrane") || n.contains("leading_web") { return p.membrane }
+    p.limb
+}
+
+/// Assign by object name to every slot (Baku imports one slot per usemtl).
+pub fn dress_object(o: baku.Obj, p: Palette) needs { baku.Baku } fails { baku.BaError } {
+    let nm = o.name()?
+    let m = pick_material(nm, p)
+    let slots = o.material_slots()?
+    if slots.len() == 0 {
+        let _ = o.mat(m)?
+        return
+    }
+    for i in 0..slots.len() {
+        let _ = o.set_material_slot(i.to_u32(), m)?
+    }
+}
+
+pub fn apply(s: baku.Scene, objs: Vec<baku.Obj>) -> Palette needs { baku.Baku } fails { baku.BaError } {
+    let p = make_materials(s)?
+    for o in objs { dress_object(o, p)? }
+    p
+}
+
+// --------------------------------------------------------------- lighting --
+
+priv fn lamp(s: baku.Scene, pos: [f32; 3], aim: [f32; 3], watts: f32, size: f32, color: [f32; 3]) needs { baku.Baku } fails { baku.BaError } {
+    let l = s.light(baku.area(watts, size)
+        .at(pos[0], pos[1], pos[2])
+        .look_at(aim[0], aim[1], aim[2])
+        .color(color[0], color[1], color[2]))?
+    let _ = l.hide_from_camera()?
+}
+
+/// One lamp: offset (x,y,z) from target, rotated about +Z by `rot` radians
+/// (camera azimuth relative to the hero 35 deg view) and scaled by `k`.
+priv fn rig(s: baku.Scene, t: [f32; 3], k: f32, c: f32, sn: f32, off: [f32; 3], watts: f32, size: f32, color: [f32; 3]) needs { baku.Baku } fails { baku.BaError } {
+    let x = (off[0] * c - off[1] * sn) * k
+    let y = (off[0] * sn + off[1] * c) * k
+    lamp(s, [t[0] + x, t[1] + y, t[2] + off[2] * k], t, watts, size, color)?
+}
+
+/// Key warm (front-right, high), cool rim pair behind (separates silhouette
+/// from the graphite ground), low cool fill, low warm kicker and a big soft
+/// overhead panel that gives soft contact shadows. Positions are relative to
+/// `target`; `k` scales distance (1.0 for the 4 m turnaround rig).
+pub fn add_studio_lights(s: baku.Scene, target: [f32; 3], k: f32, rot: f32) needs { baku.Baku } fails { baku.BaError } {
+    let t = target
+    let c = std.f32.cos(rot)
+    let sn = std.f32.sin(rot)
+    rig(s, t, k, c, sn, [3.2, -3.8, 4.0], 380.0, 3.0, [1.0, 0.82, 0.62])?
+    rig(s, t, k, c, sn, [-3.8, -2.8, 1.8], 110.0, 4.2, [0.70, 0.80, 1.0])?
+    rig(s, t, k, c, sn, [3.6, 3.4, 3.0], 1700.0, 2.2, [0.66, 0.80, 1.0])?
+    rig(s, t, k, c, sn, [-3.6, 3.2, 2.8], 1400.0, 2.2, [0.68, 0.82, 1.0])?
+    rig(s, t, k, c, sn, [-3.0, 1.0, 0.8], 110.0, 2.0, [1.0, 0.62, 0.38])?
+    rig(s, t, k, c, sn, [0.0, -0.6, 5.5], 140.0, 6.0, [1.0, 0.94, 0.88])?
+}
