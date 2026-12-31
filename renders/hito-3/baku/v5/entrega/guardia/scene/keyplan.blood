@@ -1,0 +1,78 @@
+/// Keyframe planning for Baku scenes: pick the fewest frames to key so that a
+/// clamped cubic through them stays within a tolerance of a densely sampled curve.
+/// Inserting a keyframe in Baku costs O(keys already in the scene), so keying every
+/// frame of ~120 curves is quadratic; planning keeps the same motion with ~6x fewer keys.
+namespace draconarium.studies.baku.keyplan
+
+/// Worst-error frame (0-based) of a clamped cubic through `keys`, and its error.
+pub fn plan_worst(vals: [f32], comps: u64, keys: Vec<u64>) -> [f32; 2] {
+    let worst = 0.0f32
+    let at = 0.0f32
+    let m = keys.len()
+    for c in 0..comps {
+        let slope: Vec<f32> = []
+        for k in 0..(m - 1u64) {
+            let h = (keys[k + 1u64] - keys[k]).to_f32()
+            slope.push((vals[keys[k + 1u64] * comps + c] - vals[keys[k] * comps + c]) / h)
+        }
+        let tan: Vec<f32> = []
+        for k in 0..m {
+            if k == 0u64 || k == m - 1u64 {
+                tan.push(0.0)
+            } else {
+                let d0 = slope[k - 1u64]
+                let d1 = slope[k]
+                if d0 * d1 <= 0.0 {
+                    tan.push(0.0)
+                } else {
+                    let h0 = (keys[k] - keys[k - 1u64]).to_f32()
+                    let h1 = (keys[k + 1u64] - keys[k]).to_f32()
+                    // three-point (second-order) slope, flat at local extrema: Blender auto-clamped style
+                    tan.push((d0 * h1 + d1 * h0) / (h0 + h1))
+                }
+            }
+        }
+        for k in 0..(m - 1u64) {
+            let a = keys[k]
+            let b = keys[k + 1u64]
+            let h = (b - a).to_f32()
+            let ya = vals[a * comps + c]
+            let yb = vals[b * comps + c]
+            let ma = tan[k]
+            let mb = tan[k + 1u64]
+            for i in (a + 1u64)..b {
+                let u = (i - a).to_f32() / h
+                let u2 = u * u
+                let u3 = u2 * u
+                let v = (2.0 * u3 - 3.0 * u2 + 1.0) * ya + (u3 - 2.0 * u2 + u) * h * ma
+                    + (3.0 * u2 - 2.0 * u3) * yb + (u3 - u2) * h * mb
+                let e = std.f32.abs(v - vals[i * comps + c])
+                if e > worst { worst = e; at = i.to_f32() }
+            }
+        }
+    }
+    [worst, at]
+}
+
+/// Frames (1-based, ascending) to key for `vals` (n samples x `comps`, frame 1 first).
+pub fn plan_keys(vals: [f32], comps: u64, tol: f32) -> Vec<u32> {
+    let n = vals.len() / comps
+    let keys: Vec<u64> = [0u64, n - 1u64]
+    let guard = 0u64
+    while guard < n {
+        let w = plan_worst(vals, comps, keys)
+        if w[0] <= tol { break }
+        let idx = w[1].to_u64()
+        let next: Vec<u64> = []
+        let placed = false
+        for k in keys {
+            if !placed && k > idx { next.push(idx); placed = true }
+            next.push(k)
+        }
+        keys = next
+        guard += 1u64
+    }
+    let out: Vec<u32> = []
+    for k in keys { out.push((k + 1u64).to_u32()) }
+    out
+}
