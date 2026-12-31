@@ -1,0 +1,240 @@
+namespace emberclaw.v5_tests
+
+priv fn vertex(line: str) -> emberclaw.V3 {
+    let parts = line.split(" ")
+    emberclaw.v3((std.num.parse_f64(parts[1]) ?? 0.0).to_f32(),
+        (std.num.parse_f64(parts[2]) ?? 0.0).to_f32(),
+        (std.num.parse_f64(parts[3]) ?? 0.0).to_f32())
+}
+
+priv fn smooth_test(a: f32, b: f32, x: f32) -> f32 {
+    let t = std.num.clamp<f32>((x - a) / (b - a), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+priv fn prior_fan_point(p: emberclaw.V3, side: f32, a: emberclaw.v5.Anchors) -> emberclaw.V3 {
+    let q = emberclaw.v5.wing_base_point(p, side, a)
+    let wrist = if side > 0.0 { a.wrist_r } else { a.wrist_l }
+    let shift = emberclaw.v3(0.0, 0.11, -0.42)
+    let progress = q.sub(wrist).dot(shift.unit())
+    q.add(shift.mul(smooth_test(0.0, 1.20, progress)))
+}
+
+priv fn lateral_fan_area(wrist: emberclaw.V3, fingers: [emberclaw.V3; 4]) -> f32 {
+    let area = 0.0
+    for i in 0..3 {
+        let a = fingers[i].sub(wrist)
+        let b = fingers[i + 1].sub(wrist)
+        area += std.f32.abs(a.y * b.z - a.z * b.y) * 0.5
+    }
+    area
+}
+
+test "v5 adapter preserves fixed parts and translates a plate without flattening its relief" {
+    let src: str = "o tail_0\nv 0.1 0.2 -0.7\nvt 0 0\nvn 0 1 0\nf 1/1/1 1/1/1 1/1/1\no torso_plates\nv 0.2 0.4 -0.3\nv 0.22 0.42 -0.3\nf 2/1/1 3/2/2 2/1/1\n"
+    let bytes = std.bytes.of_str(src)
+    let surface: [emberclaw.V3; 1] = [emberclaw.v3(0.21, 0.41, -0.3)]
+    let normals: [emberclaw.V3; 1] = [emberclaw.v3(0.0, 1.0, 0.0)]
+    let adapted = emberclaw.v5.adapt_bytes(bytes.view_of(), emberclaw.v5.default_anchors(), surface, normals)
+    let text = std.text.from_utf8(adapted) ?? ""
+    assert text.contains("v 0.1 0.2 -0.7\n")
+    assert text.contains("f 1/1/1 1/1/1 1/1/1\n")
+    let in_plate = false
+    let points: Vec<emberclaw.V3> = Vec.new<emberclaw.V3>()
+    for line in text.lines() {
+        if line == "o torso_plates" { in_plate = true }
+        else if line.starts_with("o ") { in_plate = false }
+        else if in_plate && line.starts_with("v ") { points.push(vertex(line)) }
+    }
+    assert points.len() == 2
+    assert std.f32.abs(points[0].x - 0.2) < 0.00001
+    assert std.f32.abs(points[1].x - 0.22) < 0.00001
+    assert std.f32.abs((points[1].y - points[0].y) - 0.02) < 0.00001
+}
+
+test "v5 torso plate normals follow their rigid contact pose" {
+    let src: str = "o torso_plates\nv 0 0 0\nvn 0 1 0\nf 1//1 1//1 1//1\n"
+    let bytes = std.bytes.of_str(src)
+    let surface: [emberclaw.V3; 1] = [emberclaw.v3(0.0, 0.0, 0.0)]
+    let normals: [emberclaw.V3; 1] = [emberclaw.v3(0.0, 0.0, 1.0)]
+    let adapted = emberclaw.v5.adapt_bytes(bytes.view_of(), emberclaw.v5.default_anchors(), surface, normals)
+    let text = std.text.from_utf8(adapted) ?? ""
+    let found = false
+    for line in text.lines() {
+        if line.starts_with("vn ") {
+            assert vertex(line).sub(emberclaw.v3(0.0, 0.0, 1.0)).length() < 0.00001
+            found = true
+        }
+    }
+    assert found
+}
+
+test "v5 wing affine transport maps all anchors and preserves face orientation" {
+    let a = emberclaw.v5.default_anchors()
+    let ow = emberclaw.v3(0.526, 0.066, 0.512)
+    let os = emberclaw.v3(0.180, 0.756, 0.265)
+    let oe = emberclaw.v3(0.615, 0.790, -0.250)
+    assert emberclaw.v5.wing_point(ow, 1.0, a).sub(a.wrist_r).length() < 0.00001
+    assert emberclaw.v5.wing_base_point(os, 1.0, a).sub(a.shoulder_r).length() < 0.00001
+    assert emberclaw.v5.wing_base_point(oe, 1.0, a).sub(a.elbow_r).length() < 0.00001
+    let e0 = emberclaw.v5.wing_base_point(os, 1.0, a).sub(emberclaw.v5.wing_base_point(ow, 1.0, a))
+    let e1 = emberclaw.v5.wing_base_point(oe, 1.0, a).sub(emberclaw.v5.wing_base_point(ow, 1.0, a))
+    let n1 = a.shoulder_r.sub(a.wrist_r).cross(a.elbow_r.sub(a.wrist_r))
+    assert e0.cross(e1).dot(n1) > 0.0
+}
+
+test "v5 high fan preserves the parts-c membrane and expands lateral projected area" {
+    let a = emberclaw.v5.default_anchors()
+    let wrist = emberclaw.v3(0.526, 0.066, 0.512)
+    assert emberclaw.v5.wing_point(wrist, 1.0, a).sub(a.wrist_r).length() < 0.00001
+    let shoulder = emberclaw.v3(0.180, 0.756, 0.265)
+    let elbow = emberclaw.v3(0.615, 0.790, -0.250)
+    assert emberclaw.v5.wing_base_point(shoulder, 1.0, a).sub(a.shoulder_r).length() < 0.00001
+    assert emberclaw.v5.wing_base_point(elbow, 1.0, a).sub(a.elbow_r).length() < 0.00001
+    let thumb = emberclaw.thumb_pts(1.0)
+    for p in thumb {
+        let base_thumb = emberclaw.v5.wing_base_point(p, 1.0, a)
+        let adapted_thumb = emberclaw.v5.wing_point(p, 1.0, a)
+        assert adapted_thumb.sub(base_thumb).length() < 0.00001
+    }
+    let fingers = emberclaw.wing_pts(1.0).fingers
+    let wrist_r = a.wrist_r
+    let parts_c: [emberclaw.V3; 4] = [
+        prior_fan_point(fingers[0], 1.0, a), prior_fan_point(fingers[1], 1.0, a),
+        prior_fan_point(fingers[2], 1.0, a), prior_fan_point(fingers[3], 1.0, a)
+    ]
+    let high: [emberclaw.V3; 4] = [
+        emberclaw.v5.wing_point(fingers[0], 1.0, a), emberclaw.v5.wing_point(fingers[1], 1.0, a),
+        emberclaw.v5.wing_point(fingers[2], 1.0, a), emberclaw.v5.wing_point(fingers[3], 1.0, a)
+    ]
+    let low: [emberclaw.V3; 4] = [
+        emberclaw.v5.wing_point_low(fingers[0], 1.0, a), emberclaw.v5.wing_point_low(fingers[1], 1.0, a),
+        emberclaw.v5.wing_point_low(fingers[2], 1.0, a), emberclaw.v5.wing_point_low(fingers[3], 1.0, a)
+    ]
+    let c_area = lateral_fan_area(wrist_r, parts_c)
+    let high_area = lateral_fan_area(wrist_r, high)
+    let low_area = lateral_fan_area(wrist_r, low)
+    assert high_area > c_area * 1.70
+    assert low_area > c_area * 1.10
+    for i in 0..4 {
+        assert std.f32.abs(high[i].x - parts_c[i].x) < 0.00001
+        assert std.f32.abs(low[i].x - parts_c[i].x) < 0.00001
+    }
+    assert high[3].y > parts_c[3].y
+    assert high[3].z < parts_c[3].z
+    assert low[3].y < high[3].y
+    assert low[3].z < parts_c[3].z
+    assert emberclaw.v5.is_distal_fan("wing_r_bones")
+    assert emberclaw.v5.is_distal_fan("wing_l_membrane")
+    assert emberclaw.v5.is_distal_fan("wing_r_claws")
+    assert emberclaw.v5.is_distal_fan("wing_leading_web_r")
+    assert emberclaw.v5.is_distal_fan("wing_leading_web_l")
+    assert !emberclaw.v5.is_distal_fan("wing_forearm")
+}
+
+test "v5 sector fan opens four distinct finger directions from the carpus" {
+    let a = emberclaw.v5.default_anchors()
+    let fingers = emberclaw.wing_pts(1.0).fingers
+    let wrist = a.wrist_r
+    let c: [emberclaw.V3; 4] = [
+        prior_fan_point(fingers[0], 1.0, a), prior_fan_point(fingers[1], 1.0, a),
+        prior_fan_point(fingers[2], 1.0, a), prior_fan_point(fingers[3], 1.0, a)
+    ]
+    let f: [emberclaw.V3; 4] = [
+        emberclaw.v5.wing_point_fan(fingers[0], 1.0, a),
+        emberclaw.v5.wing_point_fan(fingers[1], 1.0, a),
+        emberclaw.v5.wing_point_fan(fingers[2], 1.0, a),
+        emberclaw.v5.wing_point_fan(fingers[3], 1.0, a)
+    ]
+    let angle_0 = std.f32.atan2(f[0].y - wrist.y, wrist.z - f[0].z)
+    let angle_1 = std.f32.atan2(f[1].y - wrist.y, wrist.z - f[1].z)
+    let angle_2 = std.f32.atan2(f[2].y - wrist.y, wrist.z - f[2].z)
+    let angle_3 = std.f32.atan2(f[3].y - wrist.y, wrist.z - f[3].z)
+    assert angle_0 > angle_1 + 0.12
+    assert angle_1 > angle_2 + 0.12
+    assert angle_2 > angle_3 + 0.12
+    assert lateral_fan_area(wrist, f) > lateral_fan_area(wrist, c) * 1.20
+    for i in 1..4 {
+        assert std.f32.abs((f[i].x - f[0].x) - (c[i].x - c[0].x)) < 0.00001
+    }
+    assert emberclaw.v5.wing_point_fan(emberclaw.wing_pts(1.0).wrist, 1.0, a)
+        .sub(wrist).length() < 0.00001
+}
+
+test "v5 sector fan follows one smooth angular arc from each carpus lane" {
+    let anchors = emberclaw.v5.default_anchors()
+    for side in [-1.0f32, 1.0f32] {
+        let points = emberclaw.wing_pts(side)
+        let wrist = if side > 0.0 { anchors.wrist_r } else { anchors.wrist_l }
+        for lane in 0..4 {
+            let start = points.wrist
+            let end = points.fingers[lane]
+            let first_p = start.add(end.sub(start).mul(0.10))
+            let first_mapped = emberclaw.v5.wing_point_fan(first_p, side, anchors)
+            let previous = std.f32.atan2(first_mapped.y - wrist.y, wrist.z - first_mapped.z)
+            for step in 2..17 {
+                let t = step.to_f32() / 16.0
+                let p = start.add(end.sub(start).mul(t))
+                let mapped = emberclaw.v5.wing_point_fan(p, side, anchors)
+                let angle = std.f32.atan2(mapped.y - wrist.y, wrist.z - mapped.z)
+                assert std.f32.abs(angle - previous) < 0.15
+                previous = angle
+            }
+        }
+    }
+}
+
+test "v5 hooked fan keeps an elevated radial crest and a low rear tip" {
+    let a = emberclaw.v5.default_anchors()
+    let fingers = emberclaw.wing_pts(1.0).fingers
+    let wrist = a.wrist_r
+    let c: [emberclaw.V3; 4] = [
+        prior_fan_point(fingers[0], 1.0, a), prior_fan_point(fingers[1], 1.0, a),
+        prior_fan_point(fingers[2], 1.0, a), prior_fan_point(fingers[3], 1.0, a)
+    ]
+    let h: [emberclaw.V3; 4] = [
+        emberclaw.v5.wing_point_hooked(fingers[0], 1.0, a), emberclaw.v5.wing_point_hooked(fingers[1], 1.0, a),
+        emberclaw.v5.wing_point_hooked(fingers[2], 1.0, a), emberclaw.v5.wing_point_hooked(fingers[3], 1.0, a)
+    ]
+    let angle_0 = std.f32.atan2(h[0].y - wrist.y, wrist.z - h[0].z)
+    let angle_1 = std.f32.atan2(h[1].y - wrist.y, wrist.z - h[1].z)
+    let angle_2 = std.f32.atan2(h[2].y - wrist.y, wrist.z - h[2].z)
+    let angle_3 = std.f32.atan2(h[3].y - wrist.y, wrist.z - h[3].z)
+    assert angle_0 > angle_1 + 0.04
+    assert angle_1 > angle_2 + 0.04
+    assert angle_2 > angle_3 + 0.12
+    assert h[0].y > h[3].y && h[1].y > h[3].y && h[2].y > h[3].y
+    assert h[3].z < c[3].z
+    assert lateral_fan_area(wrist, h) > lateral_fan_area(wrist, c) * 1.25
+    assert emberclaw.v5.wing_point_hooked(emberclaw.wing_pts(1.0).wrist, 1.0, a)
+        .sub(wrist).length() < 0.00001
+}
+
+test "v5 I fan separates four hooked tips and preserves the carpus" {
+    let a = emberclaw.v5.default_anchors()
+    let fingers = emberclaw.wing_pts(1.0).fingers
+    let wrist = a.wrist_r
+    let h: [emberclaw.V3; 4] = [
+        emberclaw.v5.wing_point_hooked(fingers[0], 1.0, a),
+        emberclaw.v5.wing_point_hooked(fingers[1], 1.0, a),
+        emberclaw.v5.wing_point_hooked(fingers[2], 1.0, a),
+        emberclaw.v5.wing_point_hooked(fingers[3], 1.0, a)
+    ]
+    let i: [emberclaw.V3; 4] = [
+        emberclaw.v5.wing_point_i(fingers[0], 1.0, a),
+        emberclaw.v5.wing_point_i(fingers[1], 1.0, a),
+        emberclaw.v5.wing_point_i(fingers[2], 1.0, a),
+        emberclaw.v5.wing_point_i(fingers[3], 1.0, a)
+    ]
+    let angle_0 = std.f32.atan2(i[0].y - wrist.y, wrist.z - i[0].z)
+    let angle_1 = std.f32.atan2(i[1].y - wrist.y, wrist.z - i[1].z)
+    let angle_2 = std.f32.atan2(i[2].y - wrist.y, wrist.z - i[2].z)
+    let angle_3 = std.f32.atan2(i[3].y - wrist.y, wrist.z - i[3].z)
+    assert angle_0 > angle_1 + 0.07
+    assert angle_1 > angle_2 + 0.12
+    assert angle_2 > angle_3 + 0.20
+    for n in 0..4 { assert i[n].z > h[n].z - 0.035 }
+    assert lateral_fan_area(wrist, i) > lateral_fan_area(wrist, h) * 1.02
+    assert emberclaw.v5.wing_point_i(emberclaw.wing_pts(1.0).wrist, 1.0, a)
+        .sub(wrist).length() < 0.00001
+}
