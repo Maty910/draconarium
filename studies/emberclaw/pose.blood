@@ -1,0 +1,138 @@
+/// Breathing / weight pose for the continuous Emberclaw shell.
+///
+/// `breath = 0` is the approved rest pose. `breath = 1` is full inspiration:
+/// the ribcage swells about TORSO_PIVOT using the film's breathing ratios
+/// (x +1.6%, y +2.4%, z +1.7% at chest = 1), and `weight` shifts the torso,
+/// neck and shoulder girdle sideways in metres. The deformation fades out along
+/// the humerus, so both planted carpi and the whole hands (palm, thumb knuckle,
+/// nail root) stay EXACTLY at their rest coordinates. Topology is preserved:
+/// `apply_pose` only moves existing vertices and recomputes vertex normals.
+namespace emberclaw
+
+@derive(Copy)
+pub struct Pose {
+    /// Lateral weight shift of torso/neck/shoulder girdle in metres.
+    pub weight: f32 = 0.0
+    /// Inspiration amount: 0 rest, 1 full inspired breath.
+    pub breath: f32 = 0.0
+    /// Ribcage girth factor (film `Portrait.chest / 100`); 1.0 is approved.
+    pub chest: f32 = 1.0
+}
+
+pub fn rest_pose() -> Pose {
+    Pose {}
+}
+
+pub fn inspired_pose(weight: f32) -> Pose {
+    Pose { weight, breath: 1.0, chest: 1.0 }
+}
+
+/// Per-axis torso breathing scale about TORSO_PIVOT: (sx, sy, sz).
+pub fn pose_torso_scale(pose: Pose) -> V3 {
+    let g = pose.chest
+    let b = pose.breath
+    v3(g * (1.0 + 0.016 * b),
+       (0.5 + 0.5 * g) * (1.0 + 0.024 * b),
+       1.0 + 0.017 * b)
+}
+
+/// Torso-space transform: ribcage breathing scale about TORSO_PIVOT followed by
+/// the lateral weight shift. Also carries the neck (and HEAD_PIVOT).
+pub fn pose_torso_point(p: V3, pose: Pose) -> V3 {
+    let s = pose_torso_scale(pose)
+    let rel = p.sub(TORSO_PIVOT)
+    v3(TORSO_PIVOT.x + rel.x * s.x + pose.weight,
+       TORSO_PIVOT.y + rel.y * s.y,
+       TORSO_PIVOT.z + rel.z * s.z)
+}
+
+/// Normal transform for `pose_torso_point`: inverse-transpose of the positive
+/// diagonal scale (n / s), renormalized, so plate normals stay coherent.
+pub fn pose_torso_normal(n: V3, pose: Pose) -> V3 {
+    let s = pose_torso_scale(pose)
+    v3(n.x / s.x, n.y / s.y, n.z / s.z).unit()
+}
+
+/// Where the head pivot (top of the neck) sits in a given pose.
+pub fn pose_head_pivot(pose: Pose) -> V3 {
+    pose_torso_point(HEAD_PIVOT, pose)
+}
+
+/// Rigid translation that carries the head pivot from rest to `pose`.
+pub fn pose_head_delta(pose: Pose) -> V3 {
+    pose_head_pivot(pose).sub(HEAD_PIVOT)
+}
+
+priv fn seg_project(p: V3, a: V3, b: V3) -> (f32, f32) {
+    let ab = b.sub(a)
+    let l2 = ab.dot(ab)
+    let t = if l2 > 1.0e-16 { clampf(p.sub(a).dot(ab) / l2, 0.0, 1.0) } else { 0.0 }
+    let d = p.sub(a.add(ab.mul(t))).length()
+    (t, d)
+}
+
+/// Arc-length parameter (0 shoulder .. 1 hand tip) and distance to the
+/// shoulder -> elbow -> wrist -> thumb-tip polyline of one arm. Including the
+/// wrist->thumb segment keeps the whole hand inside the planted-weight mask.
+pub fn arm_param_dist(p: V3, side: f32) -> (f32, f32) {
+    let wp = wing_pts(side)
+    let s = wp.shoulder
+    let e = wp.elbow
+    let w = wp.wrist
+    let h = thumb_pts(side)[3]
+    let len1 = e.sub(s).length()
+    let len2 = w.sub(e).length()
+    let len3 = h.sub(w).length()
+    let total = maxf(len1 + len2 + len3, 1.0e-6)
+    let (t1, d1) = seg_project(p, s, e)
+    let (t2, d2) = seg_project(p, e, w)
+    let (t3, d3) = seg_project(p, w, h)
+    if d1 <= d2 && d1 <= d3 {
+        (t1 * len1 / total, d1)
+    } else if d2 <= d3 {
+        ((len1 + t2 * len2) / total, d2)
+    } else {
+        ((len1 + len2 + t3 * len3) / total, d3)
+    }
+}
+
+/// Smooth skinning mask in 0..1: 1 on the planted arm/hand, 0 on torso/neck.
+/// The axial term starts at the shoulder; the radial term keeps the flank and
+/// chest with the torso. Both are C1 smooth, so the shoulder junction deforms
+/// without a seam. At the wrist and across the whole hand the mask is exactly 1.
+pub fn arm_weight(p: V3, side: f32) -> f32 {
+    let (s, d) = arm_param_dist(p, side)
+    let along = smoothstep(0.04, 0.30, s)
+    let near = 1.0 - smoothstep(0.16, 0.28, d)
+    along * near
+}
+
+/// Torso weight: 1 on torso/neck, 0 on hands and the distal arm.
+pub fn torso_weight(p: V3) -> f32 {
+    1.0 - maxf(arm_weight(p, 1.0), arm_weight(p, -1.0))
+}
+
+/// Rest position of one surface vertex mapped into `pose`.
+pub fn pose_vertex(p: V3, pose: Pose) -> V3 {
+    let w = torso_weight(p)
+    if w == 0.0 {
+        return p
+    }
+    let q = pose_torso_point(p, pose)
+    if w == 1.0 {
+        return q
+    }
+    p.add(q.sub(p).mul(w))
+}
+
+/// Sample rest mesh + inspired mesh from one shared field evaluation. Both
+/// carry identical positions count and identical index list; the inspired mesh
+/// is exactly `apply_pose(rest, pose)` (topology coherent by construction).
+pub fn apply_pose(rest: Mesh, pose: Pose) -> Mesh {
+    let out = Mesh.duplicate(rest)
+    for i in 0..out.positions.len() {
+        out.positions[i] = pose_vertex(rest.positions[i], pose)
+    }
+    recompute_normals(mut out)
+    out
+}
