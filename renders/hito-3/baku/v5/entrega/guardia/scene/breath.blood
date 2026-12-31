@@ -1,0 +1,388 @@
+/// Emberclaw breathing study — Blood 0.0.26 + Baku (Blender 5.3).
+///
+/// Optional path: builds the unified hero (emberclaw.obj + body.obj), imports
+/// the inspired targets into a temporary Baku scene (inspired.obj + optional
+/// emberclaw-inspired.obj), verifies that every paired OBJ import preserved
+/// vertex order and topology (same points/faces/corners/face_offsets/corner
+/// points and a bounded position delta), then adds an "Inspired" shape key to
+/// each base object and keys a 4 s / 24 fps breathing loop 0 -> 1 -> 0.
+///
+/// Run:
+///   ba run studies/baku/breath.blood --root . -- out=/tmp/respiracion.mp4
+/// Arguments: base_fixed, base_body, inspired_fixed, inspired_body, out,
+/// width, height, spp, device, frames, fps, dry (true = morph verification
+/// only, no video render), save, max_delta. Missing inspired-fixed groups are
+/// skipped (body-only morph) and counted; a topology/order mismatch fails
+/// before any shape key is created.
+namespace draconarium.studies.baku.breath
+
+priv const DEFAULT_BASE_FIXED: str = "/tmp/opencode/draco-parts/emberclaw.obj"
+priv const DEFAULT_BASE_BODY: str = "/tmp/opencode/draco-parts/body.obj"
+priv const DEFAULT_INSPIRED_FIXED: str = "/tmp/opencode/draco-parts/emberclaw-inspired.obj"
+priv const DEFAULT_INSPIRED_BODY: str = "/tmp/opencode/draco-parts/inspired.obj"
+priv const DEFAULT_OUT: str = "/tmp/opencode/draco-baku/renders/respiracion.mp4"
+
+@derive(Copy)
+priv struct Palette {
+    clay: baku.Mat
+    iris: baku.Mat
+    pupil: baku.Mat
+    ivory: baku.Mat
+    studio: baku.Mat
+}
+
+@derive(Copy)
+priv struct MorphReport {
+    pairs: u64
+    missing: u64
+    verts: u64
+    max_delta: f32
+}
+
+priv fn has(s: str, lower: str, title: str) -> bool {
+    s.contains(lower) || s.contains(title)
+}
+
+priv fn is_pupil_name(s: str) -> bool {
+    has(s, "pupil", "Pupil")
+}
+
+priv fn is_iris_name(s: str) -> bool {
+    if has(s, "eyelid", "Eyelid") { return false }
+    has(s, "iris", "Iris") || has(s, "eye", "Eye")
+}
+
+priv fn is_ivory_name(s: str) -> bool {
+    has(s, "horn", "Horn")
+        || has(s, "nail", "Nail")
+        || has(s, "claw", "Claw")
+        || has(s, "talon", "Talon")
+        || has(s, "tooth", "Tooth")
+        || has(s, "teeth", "Teeth")
+        || has(s, "tusk", "Tusk")
+        || has(s, "spike", "Spike")
+        || has(s, "spine", "Spine")
+        || has(s, "hoof", "Hoof")
+}
+
+priv fn pick_material(name: str, p: Palette) -> baku.Mat {
+    if is_pupil_name(name) { return p.pupil }
+    if is_iris_name(name) { return p.iris }
+    if is_ivory_name(name) { return p.ivory }
+    p.clay
+}
+
+priv fn make_materials(s: baku.Scene) -> Palette needs { baku.Baku } fails { baku.BaError } {
+    let clay = s.material("Emberclaw Clay", baku.Pbr {
+        base_color: baku.srgb(0.67, 0.66, 0.64),
+        roughness: 0.82,
+        metallic: 0.0,
+        ior: 1.42,
+        specular: 0.35,
+    })?
+    let jade: [f32; 3] = baku.srgb(115.0 / 255.0, 202.0 / 255.0, 159.0 / 255.0)
+    let iris = s.material("Jade Iris", baku.Pbr {
+        base_color: jade,
+        roughness: 0.36,
+        metallic: 0.0,
+        ior: 1.42,
+        specular: 0.5,
+        coat: 0.24,
+        coat_roughness: 0.22,
+        emission: [jade[0] * 0.17, jade[1] * 0.17, jade[2] * 0.17],
+        emission_strength: 1.0,
+    })?
+    let pupil = s.material("Glossy Black Pupil", baku.Pbr {
+        base_color: [0.006, 0.005, 0.005],
+        roughness: 0.06,
+        metallic: 0.0,
+        ior: 1.58,
+        specular: 0.5,
+        coat: 1.0,
+        coat_roughness: 0.02,
+    })?
+    let ivory = s.material("Ivory Horn and Nails", baku.Pbr {
+        base_color: baku.srgb(228.0 / 255.0, 214.0 / 255.0, 182.0 / 255.0),
+        roughness: 0.42,
+        metallic: 0.0,
+        ior: 1.46,
+        specular: 0.5,
+        coat: 0.26,
+        coat_roughness: 0.22,
+    })?
+    let studio = s.material("Studio Slate", baku.Pbr {
+        base_color: baku.srgb(8.0 / 255.0, 11.0 / 255.0, 16.0 / 255.0),
+        roughness: 0.92,
+        metallic: 0.0,
+        ior: 1.46,
+        specular: 0.5,
+    })?
+    Palette { clay, iris, pupil, ivory, studio }
+}
+
+priv fn dress_object(o: baku.Obj, p: Palette) needs { baku.Baku } fails { baku.BaError } {
+    let nm = o.name()?
+    let slots = o.material_slots()?
+    if slots.len() == 0 {
+        let _ = o.mat(pick_material(nm, p))?
+        return
+    }
+    for i in 0..slots.len() {
+        let slot = slots.get_cloned(i) ?? .None
+        // Slot names carry the semantic material in the source OBJ.
+        let slot_tag = match slot {
+            .Some(m) => {
+                let sn = m.name()?
+                "${nm} ${sn}"
+            }
+            .None => nm.clone()
+        }
+        let _ = o.set_material_slot(i.to_u32(), pick_material(slot_tag, p))?
+    }
+}
+
+priv fn build_sweep(s: baku.Scene, mat: baku.Mat) -> baku.Obj needs { baku.Baku } fails { baku.BaError } {
+    let ys: Vec<f32> = []
+    let zs: Vec<f32> = []
+    ys.push(-8.0)
+    zs.push(0.0)
+    ys.push(3.5)
+    zs.push(0.0)
+    for i in 1..=12 {
+        let a = i.to_f32() * (1.5707963 / 12.0)
+        ys.push(3.5 + 1.5 * std.f32.sin(a))
+        zs.push(1.5 - 1.5 * std.f32.cos(a))
+    }
+    ys.push(5.0)
+    zs.push(200.0)
+    let xyz: Vec<f32> = []
+    for j in 0..ys.len() {
+        xyz.push(-500.0)
+        xyz.push(ys[j])
+        xyz.push(zs[j])
+        xyz.push(500.0)
+        xyz.push(ys[j])
+        xyz.push(zs[j])
+    }
+    let idx: Vec<u32> = []
+    for j in 0..(ys.len() - 1) {
+        let a = (j * 2).to_u32()
+        let b = a + 1
+        let c = a + 3
+        let d = a + 2
+        idx.push(a)
+        idx.push(b)
+        idx.push(c)
+        idx.push(a)
+        idx.push(c)
+        idx.push(d)
+    }
+    let sweep = s.mesh("Studio Sweep", xyz.view_of(), idx.view_of())?
+    let _ = sweep.smooth(80.0)?.mat(mat)?
+    sweep
+}
+
+priv fn area_lamp(s: baku.Scene, energy: f32, side: f32, eye: [f32; 3], aim: [f32; 3], rgb: [f32; 3]) needs { baku.Baku } fails { baku.BaError } {
+    let lamp = s.light(
+        baku.area(energy, side)
+            .at(eye[0], eye[1], eye[2])
+            .look_at(aim[0], aim[1], aim[2])
+            .color(rgb[0], rgb[1], rgb[2])
+    )?
+    let _ = lamp.hide_from_camera()?
+}
+
+priv fn build_lights(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    area_lamp(s, 228.0, 1.35, [2.7, -2.4, 3.9], [0.05, -0.05, 0.76], [1.0, 193.0 / 228.0, 157.0 / 228.0])?
+    area_lamp(s, 167.0, 3.1, [-1.2, -4.0, 1.7], [0.0, 0.0, 0.72], [103.0 / 167.0, 132.0 / 167.0, 1.0])?
+    area_lamp(s, 570.0, 1.64, [2.3, 3.3, 2.3], [0.0, 0.45, 0.86], [340.0 / 570.0, 415.0 / 570.0, 1.0])?
+    area_lamp(s, 90.0, 1.41, [-2.9, 2.6, 1.5], [0.0, 0.4, 0.55], [1.0, 64.0 / 90.0, 40.0 / 90.0])?
+}
+
+priv fn add_hero_camera(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    let eye: [f32; 3] = [4.10, -2.08, 0.87]
+    let aim: [f32; 3] = [0.0, 0.325, 0.758]
+    let focus_pt: [f32; 3] = [0.18, -0.25, 0.66]
+    let dx = aim[0] - eye[0]
+    let dy = aim[1] - eye[1]
+    let dz = aim[2] - eye[2]
+    let len = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+    let focus_m = ((focus_pt[0] - eye[0]) * dx + (focus_pt[1] - eye[1]) * dy + (focus_pt[2] - eye[2]) * dz) / len
+    let cam = baku.camera(45.0)
+        .at(eye[0], eye[1], eye[2])
+        .look_at(aim[0], aim[1], aim[2])
+        .dof(focus_m, 6.3)
+    s.shot(baku.Shot { frame: 0u32, name: "Emberclaw Hero", camera: cam })?
+    s.camera_ex(baku.CameraEx { sensor_fit: 2u32, sensor_x_mm: 36.0, sensor_y_mm: 24.0 })?
+}
+
+priv fn same_u32(a: Vec<u32>, b: Vec<u32>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn max_delta(a: Vec<f32>, b: Vec<f32>) -> f32 {
+    if a.len() != b.len() { return 1000000.0 }
+    let m = 0.0f32
+    let n = a.len() / 3u64
+    for i in 0..n {
+        let k = i * 3u64
+        let dx = a[k] - b[k]
+        let dy = a[k + 1u64] - b[k + 1u64]
+        let dz = a[k + 2u64] - b[k + 2u64]
+        let d = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+        if d > m { m = d }
+    }
+    m
+}
+
+/// Verify matching topology/vertex order for each base/target pair, then add
+/// the "Inspired" shape key and key the breathing loop. Target objects were
+/// imported after the base into the same native scene, so Baku named them
+/// `<base name>.001`; find_object resolves those duplicates in place.
+priv fn morph_keys(s: baku.Scene, base_objs: Vec<baku.Obj>, frames: u32, max_delta_m: f32) -> MorphReport needs { baku.Baku } fails { baku.BaError } {
+    let pairs = 0u64
+    let missing = 0u64
+    let verts = 0u64
+    let worst = 0.0f32
+    let mid = 1u32 + frames / 2u32
+    let last = frames
+    for o in base_objs {
+        let name = o.name()?
+        let target_name = "${name}.001"
+        let maybe = s.find_object(target_name)?
+        match maybe {
+            .None => {
+                missing += 1u64
+            }
+            .Some(t) => {
+                let a = o.read_mesh()?
+                let b = t.read_mesh()?
+                let same_counts = a.info.points == b.info.points
+                    && a.info.faces == b.info.faces
+                    && a.info.corners == b.info.corners
+                    && a.info.triangles == b.info.triangles
+                let same_topo = same_counts
+                    && same_u32(a.face_offsets, b.face_offsets)
+                    && same_u32(a.corner_points, b.corner_points)
+                    && same_u32(a.triangles, b.triangles)
+                if !same_topo {
+                    baku.set_last_error("breath: topology mismatch for object ${name}; shape key not created")
+                    fail baku.BaError { status: baku.BA_ENGINE }
+                }
+                let d = max_delta(a.positions, b.positions)
+                if d > max_delta_m {
+                    baku.set_last_error("breath: vertex order/displacement mismatch for object ${name} (max ${d} m); shape key not created")
+                    fail baku.BaError { status: baku.BA_ENGINE }
+                }
+                if d > worst { worst = d }
+                let key = o.shape_key("Inspired", b.positions)?
+                let _ = key.key(1u32, 0.0)?.key(mid, 1.0)?.key(last, 0.0)?
+                let _ = o.interp(4u32, baku.Interp.Bezier)?
+                pairs += 1u64
+                verts += a.info.points
+            }
+        }
+    }
+    MorphReport { pairs, missing, verts, max_delta: worst }
+}
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    let base_fixed = baku.arg_str("base_fixed", DEFAULT_BASE_FIXED)
+    let base_body = baku.arg_str("base_body", DEFAULT_BASE_BODY)
+    let inspired_fixed = baku.arg_str("inspired_fixed", DEFAULT_INSPIRED_FIXED)
+    let inspired_body = baku.arg_str("inspired_body", DEFAULT_INSPIRED_BODY)
+    let out_path = baku.arg_str("out", DEFAULT_OUT)
+    let save_path = baku.arg_str("save", "")
+    let width = baku.arg_u32("width", 480u32)
+    let height = baku.arg_u32("height", 270u32)
+    let spp = baku.arg_u32("spp", 8u32)
+    let device = baku.arg_str("device", "CPU")
+    let frames = baku.arg_u32("frames", 96u32)
+    let fps = baku.arg_u32("fps", 24u32)
+    let dry = baku.arg_bool("dry", false)
+    let max_delta_m = baku.arg_f32("max_delta", 0.5)
+
+    let palette = make_materials(s)?
+    let _ = s.import_asset(base_fixed)?
+    let _ = s.import_asset(base_body)?
+    let base_objs = s.scene_objects()?
+    let base_ids: Vec<u32> = []
+    for o in base_objs {
+        base_ids.push(o.id)
+        dress_object(o, palette)?
+    }
+
+    // Native engine import appends `.001` to duplicate object names, keeping
+    // the target meshes in the same engine scene for mesh_read verification.
+    let _ = s.import_asset(inspired_body)?
+    let fixed_ok = if !inspired_fixed.is_empty() {
+        try {
+            let _ = s.import_asset(inspired_fixed)?
+            true
+        } catch {
+            baku.BaError { .. } => false
+        }
+    } else {
+        false
+    }
+    let report = morph_keys(s, base_objs, frames, max_delta_m)?
+    let extras: Vec<baku.Obj> = []
+    for o in s.scene_objects()? {
+        let is_base = false
+        for id in base_ids {
+            if id == o.id { is_base = true }
+        }
+        if !is_base { extras.push(o) }
+    }
+    for o in extras { s.object_remove(o)? }
+    let _ = dbg("breath morph: pairs=${report.pairs} missing=${report.missing} verts=${report.verts} max_delta=${report.max_delta} inspired_fixed_loaded=${fixed_ok} frames=${frames} fps=${fps}")
+
+    let _sweep = build_sweep(s, palette.studio)?
+    build_lights(s)?
+    add_hero_camera(s)?
+    s.sky(0.008, 0.012, 0.020)?
+    s.color_config(baku.ColorConfig { view_transform: "AgX", look: "", exposure: 0.0, gamma: 1.0 })?
+    s.glare(baku.GlareConfig { enabled: 1u32, threshold: 1.45, mix: 0.0, size: 6u32, intensity: 0.045, tint: [1.0, 1.0, 1.0] })?
+    s.render_settings(baku.RenderSettings {
+        max_bounces: 6,
+        diffuse_bounces: 3,
+        glossy_bounces: 3,
+        transmission_bounces: 2,
+        clamp_indirect: 4.0,
+        adaptive_threshold: 0.02,
+    })?
+    s.fps(fps)?
+    s.frame_range(1i32, frames.to_i32())?
+    s.frame(1u32)?
+    if !save_path.is_empty() { s.save_blend_current(save_path)? }
+    if dry {
+        s.lint()?
+        return
+    }
+    let film = baku.Film {
+        width,
+        height,
+        samples: spp,
+        device,
+        engine: "CYCLES",
+        shutter: 0.0,
+        denoise: true,
+    }
+    s.render_video(film, out_path, baku.RenderVideoOptions {
+        start_frame: 1u32,
+        end_frame: frames,
+        step: 1u32,
+        fps_num: fps,
+        fps_den: 1u32,
+        preset: baku.BA_VIDEO_PREVIEW,
+        format: baku.BA_SEQ_PNG,
+        overwrite: true,
+        denoise: true,
+        log_progress: true,
+    })?
+    s.lint()?
+}
