@@ -1,0 +1,227 @@
+/// OpenCode familiar sprite atlas: state metadata, builder and JSON output.
+namespace draconarium.familiar
+
+pub const VERSION: u64 = 1
+pub const DEFAULT_COLS: u64 = 36
+pub const DEFAULT_ROWS: u64 = 11
+pub const DEFAULT_OUT: str = "familiar/sprites.json"
+pub const DEFAULT_RENDERS: str = "renders/hito-2b"
+pub const STATE_COUNT: u64 = 5
+
+pub const STATE_KEYS: [str; 5] = ["passant", "rampant", "volant", "sejant", "dormant"]
+pub const STATE_LABELS: [str; 5] = ["De guardia", "Cazando", "En vuelo", "Alerta", "Dormido"]
+pub const STATE_POSES: [str; 5] = ["Passant", "Rampant", "Volant", "Sejant", "Dormant"]
+pub const STATE_FILES: [str; 5] = [
+    "pose-passant.png",
+    "pose-rampant.png",
+    "pose-volant.png",
+    "pose-sejant.png",
+    "pose-dormant.png",
+]
+
+@derive(std.Json)
+pub struct AtlasSource {
+    pub dir: str,
+    pub files: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct AtlasState {
+    pub key: str,
+    pub label: str,
+    pub pose: str,
+    pub lines: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct AtlasDoc {
+    pub version: u64,
+    pub cols: u64,
+    pub rows: u64,
+    pub source: AtlasSource,
+    pub states: Vec<AtlasState>,
+}
+
+@derive(std.Json)
+pub struct AtlasSummary {
+    pub path: str,
+    pub cols: u64,
+    pub rows: u64,
+    pub states: u64,
+    pub bytes: u64,
+}
+
+@derive(Show)
+pub struct AtlasError {
+    pub message: str,
+}
+
+priv fn exists_quiet(path: str) -> bool needs { std.sys.Fs } {
+    let ok: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    ok
+}
+
+priv fn parent_dir(path: str) -> str {
+    let i: u64 = path.len()
+    while i > 0u64 {
+        i -= 1u64
+        if path.byte(i) == 47u8 {
+            if i == 0u64 {
+                return "/"
+            }
+            return path[0..i].clone()
+        }
+    }
+    ""
+}
+
+/// Resolve a relative input path first against cwd and then against the
+/// package root (when known).
+pub fn resolve_input(path: str, root: str) -> str needs { std.sys.Fs } {
+    if path.starts_with("/") {
+        return path.clone()
+    }
+    if exists_quiet(path) {
+        return path.clone()
+    }
+    if root.len() > 0 {
+        let candidate: str = std.path.join(root, path)
+        if exists_quiet(candidate) {
+            return candidate
+        }
+    }
+    path.clone()
+}
+
+/// Prefer the rebuilt Dormant still when the film team has published one:
+/// `renders/hito-2d/landing/pose-dormant.png` then `renders/hito-2d/dormant-hero.png`.
+pub fn dormant_override(base: str, root: str) -> str needs { std.sys.Fs } {
+    if root.len() > 0 {
+        let r1: str = std.path.join(root, "renders/hito-2d/landing/pose-dormant.png")
+        if exists_quiet(r1) {
+            return r1
+        }
+        let r2: str = std.path.join(root, "renders/hito-2d/dormant-hero.png")
+        if exists_quiet(r2) {
+            return r2
+        }
+    }
+    let parent: str = parent_dir(base)
+    if parent.len() > 0 {
+        let d1: str = std.path.join(parent, "hito-2d/landing/pose-dormant.png")
+        if exists_quiet(d1) {
+            return d1
+        }
+        let d2: str = std.path.join(parent, "hito-2d/dormant-hero.png")
+        if exists_quiet(d2) {
+            return d2
+        }
+    }
+    ""
+}
+
+/// Decode one PNG and produce its half-block ANSI lines.
+pub fn sprite_lines(png: [u8], cols: u64, rows: u64) -> Vec<str> fails { draconarium.sprite.PngError } {
+    let img: draconarium.sprite.Image = draconarium.sprite.decode_png(png)?
+    let bbox: draconarium.sprite.BBox = draconarium.sprite.trim_bbox(img)
+    let grid: draconarium.sprite.Grid = draconarium.sprite.resample(img, bbox, cols, rows)
+    draconarium.sprite.encode_grid(grid)
+}
+
+/// Decode one PNG into ANSI lines, reporting failures as an `AtlasError`.
+pub fn lines_for_png(png: [u8], cols: u64, rows: u64) -> Vec<str> fails { AtlasError } {
+    try {
+        sprite_lines(png, cols, rows)?
+    } catch {
+        e => {
+            let why: str = draconarium.sprite.PngError.message(e)
+            fail AtlasError { message: "cannot decode image: ${why}" }
+        }
+    }
+}
+
+/// Read a PNG for the `sprite` command, resolving relative to cwd or root.
+pub fn read_image_file(path: str, root: str) -> Vec<u8> needs { std.sys.Fs } fails { AtlasError } {
+    let resolved: str = resolve_input(path, root)
+    try {
+        std.sys.Fs.read(resolved)?
+    } catch {
+        std.sys.IoError { .. } => fail AtlasError { message: "cannot read ${resolved}" },
+    }
+}
+
+/// Build the five-state atlas from the repository renders.
+pub fn build_atlas(
+    cols: u64,
+    rows: u64,
+    renders_dir: str,
+    root: str,
+) -> AtlasDoc needs { std.sys.Fs } fails { AtlasError } {
+    let base: str = resolve_input(renders_dir, root)
+    let override_path: str = dormant_override(base, root)
+    let paths: Vec<str> = Vec.with_capacity<str>(STATE_COUNT)
+    for i in 0..4u64 {
+        paths.push(std.path.join(base, STATE_FILES[i]))
+    }
+    if override_path.len() > 0 {
+        paths.push(override_path)
+    } else {
+        paths.push(std.path.join(base, STATE_FILES[4]))
+    }
+    let files: Vec<str> = Vec.new<str>()
+    let states: Vec<AtlasState> = Vec.new<AtlasState>()
+    let i: u64 = 0
+    for path in move paths {
+        let key: str = STATE_KEYS[i].clone()
+        let bytes: Vec<u8> = try {
+            std.sys.Fs.read(path)?
+        } catch {
+            std.sys.IoError { .. } => fail AtlasError { message: "cannot read ${path}" },
+        }
+        let lines: Vec<str> = try {
+            sprite_lines(bytes, cols, rows)?
+        } catch {
+            e => {
+                let why: str = draconarium.sprite.PngError.message(e)
+                fail AtlasError { message: "cannot decode ${path}: ${why}" }
+            }
+        }
+        files.push(path)
+        states.push(AtlasState {
+            key,
+            label: STATE_LABELS[i].clone(),
+            pose: STATE_POSES[i].clone(),
+            lines,
+        })
+        i += 1u64
+    }
+    AtlasDoc {
+        version: VERSION,
+        cols,
+        rows,
+        source: AtlasSource { dir: base, files },
+        states,
+    }
+}
+
+/// Serialize and write the atlas JSON (creating parent directories) and
+/// return the byte count written.
+pub fn write_atlas(out_path: str, doc: AtlasDoc) -> u64 needs { std.sys.Fs } fails { AtlasError } {
+    let encoded: str = std.json.encode(doc)
+    let payload: str = encoded.clone()
+    payload.push("\n")
+    let parent: str = parent_dir(out_path)
+    if parent.len() > 0 && parent != "." {
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            std.sys.IoError { .. } => fail AtlasError { message: "cannot create directory ${parent}" },
+        }
+    }
+    try {
+        std.sys.write_text(out_path, payload)?
+    } catch {
+        std.sys.IoError { .. } => fail AtlasError { message: "cannot write ${out_path}" },
+    }
+    payload.len()
+}
