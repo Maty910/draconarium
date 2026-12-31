@@ -1,0 +1,70 @@
+/// Generate paired compact V5 motion targets.
+/// Usage: blood run emberclaw.v5_motion_entry.main -- [--channels] BODY.obj PARTS.obj OUT_DIR
+namespace emberclaw.v5_motion_entry
+
+priv fn write_channel(body: [u8], parts: [u8], out_dir: str, name: str,
+                      c: emberclaw.v5_motion.Controls) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let body_target = emberclaw.v5_motion.target(body, c)
+    let parts_target = emberclaw.v5_motion.target(parts, c)
+    if !emberclaw.v5_motion.same_topology(body, body_target.view_of())
+        || !emberclaw.v5_motion.same_topology(parts, parts_target.view_of()) {
+        std.sys.Stdio.eprintln("v5 motion: topology check failed for ${name}")
+        return false
+    }
+    let bp = std.path.join(out_dir, "${name}-body.obj")
+    let pp = std.path.join(out_dir, "${name}-parts.obj")
+    let bw: bool = try { std.sys.Fs.write_atomic(bp, body_target.view_of())?; true } catch { std.sys.IoError { .. } => false }
+    let pw: bool = try { std.sys.Fs.write_atomic(pp, parts_target.view_of())?; true } catch { std.sys.IoError { .. } => false }
+    if !bw || !pw {
+        std.sys.Stdio.eprintln("v5 motion: could not write ${name} pair")
+        return false
+    }
+    std.sys.Stdio.write_out("wrote ${bp} and ${pp}\n") catch { e => { let _ = e } }
+    true
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let channels = args.len() == 4u64 && args[0] == "--channels"
+        if args.len() != 3u64 && !channels {
+            std.sys.Stdio.eprintln("usage: blood run emberclaw.v5_motion_entry.main -- [--channels] BODY.obj PARTS.obj OUT_DIR")
+            return 2u8
+        }
+        let offset = if channels { 1u64 } else { 0u64 }
+        let body_path = args[offset]
+        let parts_path = args[offset + 1u64]
+        let out_dir = args[offset + 2u64]
+        let body: Vec<u8> = try { std.sys.Fs.read(body_path)? } catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("v5 motion: cannot read body input"); return 1u8 }
+        }
+        let parts: Vec<u8> = try { std.sys.Fs.read(parts_path)? } catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("v5 motion: cannot read parts input"); return 1u8 }
+        }
+        if !emberclaw.v5_compact.valid_indices(body.view_of())
+            || !emberclaw.v5_compact.valid_indices(parts.view_of())
+            || emberclaw.v5_compact.visible_head_count(parts.view_of()) != 1u64
+            || emberclaw.v5_compact.visible_group_count(parts.view_of()) != 32u64 {
+            std.sys.Stdio.eprintln("v5 motion: expected indexed compact body and 32-group parts OBJ")
+            return 1u8
+        }
+        let made: bool = try { std.sys.Fs.make_dir_all(out_dir)?; true } catch { std.sys.IoError { .. } => false }
+        if !made { std.sys.Stdio.eprintln("v5 motion: cannot create output directory"); return 1u8 }
+        if channels {
+            if !write_channel(body.view_of(), parts.view_of(), out_dir, "breath",
+                emberclaw.v5_motion.Controls { breath: 1.0, neck: 0.0, load: 0.0, settle: 0.0, tail: 0.0 }) { return 1u8 }
+            if !write_channel(body.view_of(), parts.view_of(), out_dir, "neck",
+                emberclaw.v5_motion.Controls { breath: 0.0, neck: 1.0, load: 0.0, settle: 0.0, tail: 0.0 }) { return 1u8 }
+            if !write_channel(body.view_of(), parts.view_of(), out_dir, "load",
+                emberclaw.v5_motion.Controls { breath: 0.0, neck: 0.0, load: 1.0, settle: 0.0, tail: 0.0 }) { return 1u8 }
+            if !write_channel(body.view_of(), parts.view_of(), out_dir, "settle",
+                emberclaw.v5_motion.Controls { breath: 0.0, neck: 0.0, load: 0.0, settle: 1.0, tail: 0.0 }) { return 1u8 }
+            if !write_channel(body.view_of(), parts.view_of(), out_dir, "tail",
+                emberclaw.v5_motion.Controls { breath: 0.0, neck: 0.0, load: 0.0, settle: 0.0, tail: 1.0 }) { return 1u8 }
+            return 0u8
+        }
+        let c = emberclaw.v5_motion.Controls { breath: 1.0, neck: 0.35, load: 0.4, settle: 0.25, tail: 0.0 }
+        if write_channel(body.view_of(), parts.view_of(), out_dir, "emberclaw-v5-motion",
+            c) { 0u8 } else { 1u8 }
+    }
+}
