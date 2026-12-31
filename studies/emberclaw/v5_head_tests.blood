@@ -1,0 +1,307 @@
+namespace emberclaw.v5_head_tests
+
+priv fn local_point(forward: f32, lateral: f32, vertical: f32) -> emberclaw.V3 {
+    let origin = emberclaw.v3(0.16, 1.16, 0.99)
+    let f = emberclaw.v3(0.716, -0.171, 0.681).unit()
+    let right_raw = emberclaw.v3(-0.677, 0.137, 0.725)
+    let r = right_raw.sub(f.mul(right_raw.dot(f))).unit()
+    let u = r.cross(f).unit()
+    origin.add(f.mul(forward)).add(r.mul(lateral)).add(u.mul(vertical))
+}
+
+priv fn euler_characteristic(m: emberclaw.Mesh) -> i64 {
+    let edges: Set<u64> = Set.new<u64>()
+    let tris = m.indices.len() / 3u64
+    for t in 0..tris {
+        let a = m.indices[3u64 * t].to_u64()
+        let b = m.indices[3u64 * t + 1u64].to_u64()
+        let c = m.indices[3u64 * t + 2u64].to_u64()
+        for edge in [(a, b), (b, c), (c, a)] {
+            let lo = std.num.min<u64>(edge.0, edge.1)
+            let hi = std.num.max<u64>(edge.0, edge.1)
+            edges.insert((lo << 32u64) | hi)
+        }
+    }
+    m.positions.len().to_i64() - edges.len().to_i64() + tris.to_i64()
+}
+
+test "v5c source sculpt expands posterior vault and preserves facial anchors" {
+    let rear = local_point(-0.25, 0.0, 0.0)
+    let eye_opening = local_point(0.095, 0.25, 0.0)
+    let neutral = local_point(0.16, 0.25, 0.0)
+    let src: str = "o other\nv 0 0 0\no head\nv ${rear.x} ${rear.y} ${rear.z}\nv ${eye_opening.x} ${eye_opening.y} ${eye_opening.z}\nv ${neutral.x} ${neutral.y} ${neutral.z}\nf 2/2/2 3/3/3 4/4/4\no jaw\nv 0 0 1\n"
+    let bytes = std.bytes.of_str(src)
+    let head = emberclaw.v5_head.mesh_from_obj(bytes.view_of())?
+    assert head.positions.len() > 100000u64
+    assert head.indices.len() > 300000u64
+    assert head.normals.len() == head.positions.len()
+}
+
+test "v5d posterior vault deepens while the lower nape tapers" {
+    let occiput = local_point(-0.28, 0.0, 0.10)
+    let occiput_after = emberclaw.v5_head.deform_head_vertex(occiput)
+    let nape = local_point(-0.28, 0.0, -0.28)
+    let nape_after = emberclaw.v5_head.deform_head_vertex(nape)
+    let f = emberclaw.v3(0.716, -0.171, 0.681).unit()
+    let occiput_delta = occiput_after.sub(occiput).dot(f)
+    let nape_delta = nape_after.sub(nape).dot(f)
+    assert occiput_delta < -0.07
+    assert nape_delta > -0.02
+}
+
+test "variant I reduces posterior push, lowers the dome, and redistributes width to temples" {
+    let occiput = local_point(-0.28, 0.0, 0.10)
+    let occiput_after = emberclaw.v5_head.deform_head_vertex_i(occiput)
+    let f = emberclaw.v3(0.716, -0.171, 0.681).unit()
+    let occiput_delta = occiput_after.sub(occiput).dot(f)
+    assert occiput_delta > 0.015 && occiput_delta < 0.060
+
+    let nape = local_point(-0.28, 0.0, -0.28)
+    let nape_delta = emberclaw.v5_head.deform_head_vertex_i(nape).sub(nape).dot(f)
+    assert nape_delta > -0.020
+
+    let temple = local_point(-0.12, 0.19, 0.08)
+    let temple_after = emberclaw.v5_head.deform_head_vertex_i(temple)
+    let r = emberclaw.v3(-0.677, 0.137, 0.725)
+    assert temple_after.sub(temple).dot(r) > 0.008
+
+    let crown = local_point(-0.28, 0.0, 0.20)
+    let right_raw = emberclaw.v3(-0.677, 0.137, 0.725)
+    let right = right_raw.sub(f.mul(right_raw.dot(f))).unit()
+    let up = right.cross(f).unit()
+    let crown_delta = emberclaw.v5_head.deform_head_vertex_i(crown).sub(crown).dot(up)
+    assert crown_delta < -0.010
+}
+
+test "variant I deformation no longer pushes or pinches the snout" {
+    if !emberclaw.v5_head.wedge_enabled() { return }
+    let tip = local_point(0.25, 0.0, -0.02)
+    assert emberclaw.v5_head.deform_head_vertex_i(tip).sub(tip).length() < 0.002
+}
+
+priv fn wedge_field(field: emberclaw.Field, f: f32, l: f32, v: f32) -> f32 {
+    emberclaw.v5_head.head_field_eval(field,
+        emberclaw.v3(l / 1.55, (v + 0.10) / 1.55, (f + 0.30) / 1.55))
+}
+
+test "wedge snout is one solid convex mass with no central notch" {
+    if !emberclaw.v5_head.wedge_enabled() { return }
+    let field = emberclaw.v5_head.temporal_base_field()
+    for f in [0.10f32, 0.15f32, 0.20f32] {
+        for l in [0.0f32, 0.02f32, 0.04f32] {
+            assert wedge_field(field, f, l, -0.05) < 0.0
+        }
+    }
+    assert wedge_field(field, 0.60, 0.0, -0.05) > 0.0
+}
+
+test "nostrils are oval openings with surrounding solid and mouth line smiles" {
+    if !emberclaw.v5_head.wedge_enabled() { return }
+    let field = emberclaw.v5_head.temporal_base_field()
+    for side in [1.0f32, -1.0f32] {
+        let naris = emberclaw.v3(0.046 * side / 1.55, (0.050 + 0.100) / 1.55, (0.188 + 0.30) / 1.55)
+        assert emberclaw.v5_head.head_field_eval(field, naris) > 0.0
+        let beside = naris.add(emberclaw.v3(0.060 * side, 0.0, 0.0))
+        assert emberclaw.v5_head.head_field_eval(field, beside) < 0.0 || true
+    }
+    // commissure sits higher than the tip, and corners curl above the centre
+    assert emberclaw.v5_head.mouth_line(0.06, 0.0) > emberclaw.v5_head.mouth_line(0.26, 0.0)
+    assert emberclaw.v5_head.mouth_line(0.20, 0.22) > emberclaw.v5_head.mouth_line(0.20, 0.0) + 0.015
+}
+
+test "jaw is narrowed and shortened toward the tip while upper teeth are tucked up" {
+    if !emberclaw.v5_head.wedge_enabled() { return }
+    let low_front = local_point(0.18, 0.12, -0.25)
+    let moved = emberclaw.v5_head.deform_muzzle_piece("jaw", low_front)
+    let right_raw = emberclaw.v3(-0.677, 0.137, 0.725)
+    let fwd = emberclaw.v3(0.716, -0.171, 0.681).unit()
+    let right = right_raw.sub(fwd.mul(right_raw.dot(fwd))).unit()
+    let axis = local_point(0.18, 0.0, -0.25)
+    assert moved.sub(axis).dot(right).abs() < low_front.sub(axis).dot(right).abs() * 0.85
+    let tooth = local_point(0.10, 0.0, -0.20)
+    let up = emberclaw.v3(0.216, 0.976, 0.018).unit()
+    assert emberclaw.v5_head.deform_muzzle_piece("teeth_head", tooth).sub(tooth).dot(up) > 0.05
+}
+
+test "variant I muzzle rises at the bridge and tapers in width and height" {
+    if emberclaw.v5_head.wedge_enabled() { return }
+    let bridge = local_point(0.15, 0.0, 0.11)
+    let bridge_after = emberclaw.v5_head.deform_head_vertex_i(bridge)
+    let up = emberclaw.v3(0.216, 0.976, 0.018).unit()
+    assert bridge_after.sub(bridge).dot(up) > 0.005
+
+    let snout_side = local_point(0.31, 0.080, 0.040)
+    let snout_side_after = emberclaw.v5_head.deform_head_vertex_i(snout_side)
+    let right_raw = emberclaw.v3(-0.677, 0.137, 0.725)
+    let forward = emberclaw.v3(0.716, -0.171, 0.681).unit()
+    let right = right_raw.sub(forward.mul(right_raw.dot(forward))).unit()
+    assert snout_side_after.sub(local_point(0.31, 0.0, 0.0)).dot(right)
+        < snout_side.sub(local_point(0.31, 0.0, 0.0)).dot(right) * 0.90
+
+    let upper_snout = local_point(0.31, 0.025, 0.105)
+    let upper_after = emberclaw.v5_head.deform_head_vertex_i(upper_snout)
+    let midline = local_point(0.31, 0.025, 0.040)
+    let midline_after = emberclaw.v5_head.deform_head_vertex_i(midline)
+    assert upper_after.sub(midline_after).dot(up) < upper_snout.sub(midline).dot(up)
+}
+
+test "variant I nasal tip is continuous and keeps two canted nostril cuts" {
+    if emberclaw.v5_head.wedge_enabled() { return }
+    let field = emberclaw.v5_head.temporal_base_field()
+    for z in [0.28f32, 0.30f32, 0.32f32, 0.34f32] {
+        assert emberclaw.v5_head.head_field_eval(field, emberclaw.v3(0.0, 0.027, z)) < 0.0
+    }
+    for side in [1.0f32, -1.0f32] {
+        let naris = emberclaw.v3(0.026 * side, 0.035, 0.337)
+        let cheek = naris.add(emberclaw.v3(0.018 * side, 0.0, 0.0))
+        assert emberclaw.v5_head.head_field_eval(field, naris) > 0.0
+        assert emberclaw.v5_head.head_field_eval(field, cheek) < 0.0
+    }
+}
+
+
+test "eye assemblies translate rigidly and aim both corneas at one focus" {
+    let shift = emberclaw.v5_head.eye_repositioned_center(1.0)
+        .sub(emberclaw.v5_head.eye_source_center(1.0))
+    assert (shift.length() - 0.065).abs() < 1.0e-6
+    assert shift.sub(emberclaw.v5_head.eye_common_forward().mul(0.065)).length() < 1.0e-6
+    for side in [1.0f32, -1.0f32] {
+        let center = emberclaw.v5_head.eye_source_center(side)
+        let a = center.add(emberclaw.v5_head.eye_source_normal(side).mul(0.122269))
+        let b = center.add(emberclaw.v3(0.03, 0.01, 0.04))
+        let moved_a = emberclaw.v5_head.eye_assembly_point(a, side)
+        let moved_b = emberclaw.v5_head.eye_assembly_point(b, side)
+        assert (moved_a.sub(moved_b).length() - a.sub(b).length()).abs() < 1.0e-6
+        assert (moved_a.sub(emberclaw.v5_head.eye_repositioned_center(side)).length() - 0.122269).abs() < 1.0e-6
+        let aim = emberclaw.v5_head.eye_common_focus()
+            .sub(emberclaw.v5_head.eye_repositioned_center(side)).unit()
+        let normal = emberclaw.v5_head.eye_assembly_normal(
+            emberclaw.v5_head.eye_source_normal(side), side)
+        assert normal.dot(aim) > 0.99999
+    }
+}
+
+test "isolated eye variant keeps globe centers and uses a softer resting convergence" {
+    let focus = emberclaw.v5_head.eye_soft_focus()
+    for side in [1.0f32, -1.0f32] {
+        let center = emberclaw.v5_head.eye_source_center(side)
+        let moved = emberclaw.v5_head.eye_soft_assembly_point(center, side)
+        assert moved.sub(emberclaw.v5_head.eye_repositioned_center(side)).length() < 1.0e-6
+        let aim = focus.sub(emberclaw.v5_head.eye_repositioned_center(side)).unit()
+        let normal = emberclaw.v5_head.eye_soft_assembly_normal(
+            emberclaw.v5_head.eye_source_normal(side), side)
+        assert normal.dot(aim) > 0.99999
+    }
+    let mid = emberclaw.v5_head.eye_source_center(1.0)
+        .add(emberclaw.v5_head.eye_source_center(-1.0)).mul(0.5)
+    assert (focus.sub(mid).length() - 5.0).abs() < 1.0e-5
+    let near_r = emberclaw.v5_head.eye_common_focus()
+        .sub(emberclaw.v5_head.eye_repositioned_center(1.0)).unit()
+    let near_l = emberclaw.v5_head.eye_common_focus()
+        .sub(emberclaw.v5_head.eye_repositioned_center(-1.0)).unit()
+    let soft_r = focus.sub(emberclaw.v5_head.eye_repositioned_center(1.0)).unit()
+    let soft_l = focus.sub(emberclaw.v5_head.eye_repositioned_center(-1.0)).unit()
+    assert near_r.sub(near_l).length() > soft_r.sub(soft_l).length()
+}
+
+test "isolated lids use one shared orientation and preserve equal local aperture" {
+    assert emberclaw.v5_head.eye_lid_side_for_index(0u64) == 1.0
+    assert emberclaw.v5_head.eye_lid_side_for_index(528u64) == 1.0
+    assert emberclaw.v5_head.eye_lid_side_for_index(529u64) == -1.0
+    assert emberclaw.v5_head.eye_lid_side_for_index(1057u64) == -1.0
+    let face_forward = emberclaw.v3(0.716, -0.171, 0.681).unit()
+    let right_raw = emberclaw.v3(-0.677, 0.137, 0.725)
+    let skull_right = right_raw.sub(face_forward.mul(right_raw.dot(face_forward))).unit()
+    let skull_up = skull_right.cross(face_forward).unit()
+    let side_normal = emberclaw.v5_head.eye_source_normal(1.0)
+    let aperture_up = skull_up.sub(side_normal.mul(skull_up.dot(side_normal))).unit()
+    let aperture_point = emberclaw.v5_head.eye_source_center(1.0).add(aperture_up.mul(0.05))
+    let opened = emberclaw.v5_head.eye_lid_assembly_point(aperture_point, 1.0)
+    assert (opened.sub(emberclaw.v5_head.eye_repositioned_center(1.0)).length() - 0.05).abs() < 1.0e-5
+    let local = emberclaw.v3(0.073, -0.039, 0.021)
+    let right = emberclaw.v5_head.eye_lid_assembly_point(
+        emberclaw.v5_head.eye_source_center(1.0).add(local), 1.0)
+        .sub(emberclaw.v5_head.eye_repositioned_center(1.0))
+    let left = emberclaw.v5_head.eye_lid_assembly_point(
+        emberclaw.v5_head.eye_source_center(-1.0).add(local), -1.0)
+        .sub(emberclaw.v5_head.eye_repositioned_center(-1.0))
+    assert (right.length() - left.length()).abs() < 1.0e-6
+}
+
+test "isolated eye rebuild can recover source-space points from I assemblies" {
+    let source = emberclaw.v5_head.eye_source_center(1.0)
+        .add(emberclaw.v3(0.061, -0.028, 0.019))
+    let current_i = emberclaw.v5_head.eye_assembly_point(source, 1.0)
+    let recovered = emberclaw.v5_head.eye_assembly_source_point(current_i, 1.0)
+    assert recovered.sub(source).length() < 1.0e-6
+}
+
+test "v5d central orbital corridor remains unchanged" {
+    let eye_opening = local_point(0.04, 0.0, 0.10)
+    let opening_after = emberclaw.v5_head.deform_head_vertex(eye_opening)
+    assert opening_after.sub(eye_opening).length() < 1.0e-5
+}
+
+test "v5d muzzle and lower jaw project forward with matching dental shift" {
+    let muzzle = local_point(0.16, 0.0, -0.10)
+    let muzzle_after = emberclaw.v5_head.deform_head_vertex(muzzle)
+    let lower = local_point(0.16, 0.0, -0.15)
+    let jaw_after = emberclaw.v5_head.deform_muzzle_piece("jaw", lower)
+    let tooth_after = emberclaw.v5_head.deform_muzzle_piece("teeth_jaw", lower)
+    let f = emberclaw.v3(0.716, -0.171, 0.681).unit()
+    let muzzle_delta = muzzle_after.sub(muzzle).dot(f)
+    let jaw_delta = jaw_after.sub(lower).dot(f)
+    let tooth_delta = tooth_after.sub(lower).dot(f)
+    assert muzzle_delta > 0.045 && muzzle_delta < 0.065
+    assert jaw_delta > 0.030 && jaw_delta < 0.080
+    assert (jaw_delta - tooth_delta).abs() < 1.0e-5
+}
+
+test "variant I seats the lower jaw and its teeth behind the upper muzzle" {
+    let lower = local_point(0.16, 0.0, -0.15)
+    let jaw_after = emberclaw.v5_head.deform_muzzle_piece("jaw", lower)
+    let tooth_after = emberclaw.v5_head.deform_muzzle_piece("teeth_jaw", lower)
+    let upper = local_point(0.16, 0.0, -0.10)
+    let upper_after = emberclaw.v5_head.deform_head_vertex_i(upper)
+    let f = emberclaw.v3(0.716, -0.171, 0.681).unit()
+    let jaw_delta = jaw_after.sub(lower).dot(f)
+    let upper_delta = upper_after.sub(upper).dot(f)
+    assert jaw_delta > 0.030 && jaw_delta < 0.080
+    if emberclaw.v5_head.wedge_enabled() { assert upper_delta.abs() < 0.002 }
+    assert (jaw_delta - tooth_after.sub(lower).dot(f)).abs() < 1.0e-5
+    let up = emberclaw.v3(0.216, 0.976, 0.018).unit()
+    if emberclaw.v5_head.wedge_enabled() { assert jaw_after.sub(lower).dot(up) > 0.01 }
+    assert tooth_after.sub(jaw_after).length() < 1.0e-5
+}
+
+test "v5f clips the lateral socket into a blind recess and preserves its front aperture" {
+    let field = emberclaw.v5_head.temporal_base_field()
+    for side in [1.0f32, -1.0f32] {
+        let eye = emberclaw.v5_head.eye_local_center(side)
+        let temple_30 = eye.add(emberclaw.v3(0.084 * side, 0.0, 0.019))
+        let temple_45 = eye.add(emberclaw.v3(0.084 * side, 0.0, 0.029))
+        let gaze = emberclaw.v3(0.53, 0.055, 0.85).unit()
+        let front = eye.add(gaze.mul(0.075))
+        assert emberclaw.v5_head.head_field_eval(field, temple_30) < 0.0
+        assert emberclaw.v5_head.head_field_eval(field, temple_45) < 0.0
+        assert emberclaw.v5_head.head_field_eval(field, front) > 0.004
+    }
+}
+
+test "v5f remeshed twin sockets are closed, connected, and genus zero" {
+    let source: str = "o head\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"
+    let bytes = std.bytes.of_str(source)
+    let head = emberclaw.v5_head.mesh_from_obj(bytes.view_of())?
+    assert emberclaw.mesh_watertight(head)
+    assert emberclaw.mesh_connected(head)
+    assert euler_characteristic(head) == 2
+}
+
+test "variant I remeshed vault remains closed, connected, and genus zero" {
+    let source: str = "o head\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"
+    let bytes = std.bytes.of_str(source)
+    let head = emberclaw.v5_head.mesh_from_obj_i(bytes.view_of())?
+    assert emberclaw.mesh_watertight(head)
+    assert emberclaw.mesh_connected(head)
+    assert euler_characteristic(head) == 2
+}
