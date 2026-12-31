@@ -26,7 +26,7 @@ integración con Baku.
 cd /home/ma7ito/dev/blood-projects/draconarium/studies/emberclaw
 blood check
 blood lint
-blood test --timeout 240  # 106 tests: geometría, anatomía, pose/topología, compañero, guard
+blood test --timeout 240  # 124 tests: geometría, anatomía, pose/topología, compañero, guard
 blood build -o /tmp/opencode/emberclaw
 ```
 
