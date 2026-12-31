@@ -1,0 +1,82 @@
+namespace emberclaw.v5_motion_tests
+
+test "rest target is geometric identity and topology preserving" {
+    let src = std.bytes.of_str("o body\nv 0 0.7 -0.3\nv 0.1 0.7 -0.3\nv 0 0.8 -0.3\nf 1 2 3\no head\nv 0 1 0.8\n")
+    let dst = emberclaw.v5_motion.target(src.view_of(),
+        emberclaw.v5_motion.Controls { breath: 0.0, neck: 0.0, load: 0.0, settle: 0.0, tail: 0.0 })
+    assert emberclaw.v5_motion.same_topology(src.view_of(), dst.view_of())
+    assert emberclaw.v5_compact.valid_indices(dst.view_of())
+}
+
+test "head-follow is a single rigid delta; eyes and horns share it" {
+    let c = emberclaw.v5_motion.Controls { breath: 0.0, neck: 1.0, load: 0.0, settle: 0.0, tail: 0.0 }
+    let d = emberclaw.v5_motion.head_delta(c)
+    assert d.x > 0.021
+    assert d.y > 0.003
+    let a = emberclaw.v5_motion.group_delta("head", emberclaw.v3(0.0, 1.0, 0.8), c)
+    let b = emberclaw.v5_motion.group_delta("eye_r", emberclaw.v3(0.1, 1.0, 0.8), c)
+    assert a.sub(b).length() == 0.0
+}
+
+test "feet stay planted and both V5 carpi are explicit load anchors" {
+    let c = emberclaw.v5_motion.Controls { breath: 0.0, neck: 0.0, load: 1.0, settle: 1.0, tail: 0.0 }
+    let foot = emberclaw.v5_motion.group_delta("leg_claws_r", emberclaw.v3(0.2, 0.0, -0.5), c)
+    assert foot.y == 0.0
+    let wrist = emberclaw.v5_wing_pts(1.0).wrist
+    let d = emberclaw.v5_motion.wing_delta(wrist, 1.0, c)
+    assert d.length() == 0.0
+    assert emberclaw.v5_motion.wing_delta(emberclaw.v5_wing_pts(-1.0).wrist, -1.0, c).length() == 0.0
+    assert emberclaw.v5_motion.group_delta("wing_r_claws", wrist, c).length() == 0.0
+    assert emberclaw.v5_motion.group_delta("wing_l_claws", emberclaw.v5_wing_pts(-1.0).wrist, c).length() == 0.0
+}
+
+test "signed motion channels are linear around rest" {
+    let plus = emberclaw.v5_motion.Controls { breath: 0.4, neck: -0.3, load: 0.6, settle: 0.2, tail: -0.5 }
+    let minus = emberclaw.v5_motion.Controls { breath: -0.4, neck: 0.3, load: -0.6, settle: -0.2, tail: 0.5 }
+    let p = emberclaw.v3(0.0, 0.72, 0.25)
+    let a = emberclaw.v5_motion.body_delta(p, plus)
+    let b = emberclaw.v5_motion.body_delta(p, minus)
+    assert a.add(b).length() < 0.000001
+    let wp = emberclaw.v5_wing_pts(1.0).elbow
+    let wa = emberclaw.v5_motion.wing_delta(wp, 1.0, plus)
+    let wb = emberclaw.v5_motion.wing_delta(wp, 1.0, minus)
+    assert wa.add(wb).length() < 0.000001
+}
+
+test "posterior arm surface shares body and wing breath and bilateral load field" {
+    let positive = emberclaw.v5_motion.Controls { breath: 0.7, neck: 0.0, load: 0.8, settle: 0.0, tail: 0.0 }
+    let negative = emberclaw.v5_motion.Controls { breath: -0.6, neck: 0.0, load: -0.7, settle: 0.0, tail: 0.0 }
+    let combined = emberclaw.v5_motion.Controls { breath: 0.45, neck: 0.0, load: -0.35, settle: 0.0, tail: 0.0 }
+    for side in [-1.0f32, 1.0] {
+        let pts = emberclaw.v5_wing_pts(side)
+        let axis = pts.elbow.sub(pts.shoulder)
+        let normal = emberclaw.v3(-axis.z, 0.0, axis.x).mul(1.0 / emberclaw.v3(-axis.z, 0.0, axis.x).length())
+        for i in 0..7u64 {
+            let t = 0.12 + i.to_f32() * 0.12
+            let center = pts.shoulder.add(axis.mul(t))
+            let radius = emberclaw.lerpf(emberclaw.LIMB_RADII[0], emberclaw.LIMB_RADII[2], t)
+                + emberclaw.LIMB_RADIUS_OFFSET
+            let surface = center.add(normal.mul(radius))
+            for c in [positive, negative, combined] {
+                let body = emberclaw.v5_motion.body_delta(surface, c)
+                let wing = emberclaw.v5_motion.wing_delta(surface, side, c)
+                assert body.sub(wing).length() < 0.000001
+            }
+        }
+    }
+}
+
+test "combined shared arm field remains additive and carpi planted" {
+    let breath = emberclaw.v5_motion.Controls { breath: 0.4, neck: 0.0, load: 0.0, settle: 0.0, tail: 0.0 }
+    let load = emberclaw.v5_motion.Controls { breath: 0.0, neck: 0.0, load: -0.6, settle: 0.0, tail: 0.0 }
+    let combined = emberclaw.v5_motion.Controls { breath: 0.4, neck: 0.0, load: -0.6, settle: 0.0, tail: 0.0 }
+    for side in [-1.0f32, 1.0] {
+        let pts = emberclaw.v5_wing_pts(side)
+        let p = pts.shoulder.add(pts.elbow.sub(pts.shoulder).mul(0.55))
+            .add(emberclaw.v3(0.0, 0.0, 0.08))
+        let sum = emberclaw.v5_motion.wing_delta(p, side, breath)
+            .add(emberclaw.v5_motion.wing_delta(p, side, load))
+        assert sum.sub(emberclaw.v5_motion.wing_delta(p, side, combined)).length() < 0.000001
+        assert emberclaw.v5_motion.wing_delta(pts.wrist, side, combined).length() == 0.0
+    }
+}
