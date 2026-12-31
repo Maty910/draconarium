@@ -1,0 +1,56 @@
+# Build artifacts and toolchain
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+
+# Caches, temp, dependencies, local state
+db/
+cache/
+tmp/
+node_modules/
+logs/
+frames/
+progreso.txt
+
+# Archives and heavy intermediates
+*.gz
+*.tar
+*.tar.*
+*.tgz
+*.mp4
+
+# Study outputs (OBJ, comparison renders, ...)
+studies/**/renders/
+
+# Renders: ignore everything except an explicit whitelist of
+# lightweight final images and reproducible recipes.
+renders/**
+!renders/**/
+
+# Final approved images (each <= ~1 MB)
+!renders/hito-3/baku/v5/pro/turnaround.png
+!renders/hito-3/baku/v5/pro/hero.png
+!renders/hito-3/baku/v5/pro/cara.png
+!renders/hito-3/baku/v5/entrega/guardia/poster.png
+!renders/hito-3/baku/v5/entrega/guardia/lamina.png
+
+# Final video (~0.7 MB)
+!renders/hito-3/baku/v5/entrega/guardia/guardia-v5-pro.mp4
+
+# Lightweight reproducible recipes
+!renders/hito-3/baku/v5/entrega/guardia/README.md
+!renders/hito-3/baku/v5/entrega/guardia/render.sh
+!renders/hito-3/baku/v5/entrega/guardia/reproducir.sh
+!renders/hito-3/baku/v5/entrega/guardia/scene/
+!renders/hito-3/baku/v5/entrega/guardia/scene/*.blood
+!renders/hito-3/baku/v5/entrega/diagnostico/README.md
+!renders/hito-3/baku/v5/entrega/diagnostico/reproducir.sh
+!renders/hito-3/baku/v5/entrega/diagnostico/*.blood
+
+# Plugin demo assets (small, self-made)
+!opencode-plugin/**/assets/*.mp4
