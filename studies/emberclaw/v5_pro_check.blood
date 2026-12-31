@@ -1,0 +1,256 @@
+/// Numeric verification of the pro-arm/pelvis family: triceps strip weld
+/// (edge counts, manifold seam, winding, root-on-body distance) and the
+/// thigh_scutes-to-thigh surface distance.
+/// usage: blood run emberclaw.v5_pro_check.main -- BODY.obj COMPACT_PARTS.obj FAMILY_PARTS.obj
+namespace emberclaw.v5_pro_check
+
+priv struct Obj {
+    verts: Vec<emberclaw.V3>
+    names: Vec<str>
+    faces: Vec<Vec<u64>>
+}
+
+priv fn num(s: str) -> f32 { (std.num.parse_f64(s) ?? 0.0).to_f32() }
+
+priv fn parse(source: str) -> Obj {
+    let o = Obj { verts: [], names: [], faces: [] }
+    for line in source.lines() {
+        if line.starts_with("o ") {
+            o.names.push(line[2..line.len()].trim())
+            o.faces.push([])
+        } else if line.starts_with("v ") {
+            let t = line.split(" ")
+            o.verts.push(emberclaw.v3(num(t[1]), num(t[2]), num(t[3])))
+        } else if line.starts_with("f ") && o.names.len() > 0u64 {
+            let t = line.split(" ")
+            let idx: Vec<u64> = []
+            for k in 1..t.len() {
+                let part = t[k].split("/")
+                idx.push((std.num.parse_u64(part[0]) ?? 1u64) - 1u64)
+            }
+            let last = o.faces.len() - 1u64
+            for q in idx { o.faces[last].push(q) }
+            o.faces[last].push(std.u64.MAX)
+        }
+    }
+    o
+}
+
+priv fn find(o: Obj, name: str) -> u64 {
+    for i in 0..o.names.len() { if o.names[i] == name { return i } }
+    std.u64.MAX
+}
+
+priv fn nearest(points: [emberclaw.V3], q: emberclaw.V3) -> f32 {
+    let best = 1.0e9f32
+    for p in points {
+        let d = p.sub(q).length()
+        if d < best { best = d }
+    }
+    best
+}
+
+priv fn edge_key(a: u64, b: u64) -> u64 {
+    if a < b { a * 4294967296u64 + b } else { b * 4294967296u64 + a }
+}
+
+/// (boundary edges, non-manifold edges, inverted-winding edges, triangles) of one object.
+priv fn stats(o: Obj, obj: u64) -> (u64, u64, u64, u64) {
+    let fwd: Map<u64, u32> = Map.new()
+    let bwd: Map<u64, u32> = Map.new()
+    let keys: Vec<u64> = []
+    let tris = 0u64
+    let f = o.faces[obj]
+    let k = 0u64
+    while k + 3u64 < f.len() {
+        tris += 1u64
+        for e in 0..3u64 {
+            let a = f[k + e]
+            let b = f[k + (e + 1u64) % 3u64]
+            let key = edge_key(a, b)
+            if !fwd.contains(key) && !bwd.contains(key) { keys.push(key); fwd.insert(key, 0u32); bwd.insert(key, 0u32) }
+            if a < b { let c = fwd.lookup(key) ?? 0u32; fwd.insert(key, c + 1u32) }
+            else { let c = bwd.lookup(key) ?? 0u32; bwd.insert(key, c + 1u32) }
+        }
+        k += 4u64
+    }
+    let boundary = 0u64
+    let nonman = 0u64
+    let inverted = 0u64
+    for key in keys {
+        let a = fwd.lookup(key) ?? 0u32
+        let b = bwd.lookup(key) ?? 0u32
+        if a + b == 1u32 { boundary += 1u64 }
+        else if a + b > 2u32 { nonman += 1u64 }
+        else if a == 2u32 || b == 2u32 { inverted += 1u64 }
+    }
+    (boundary, nonman, inverted, tris)
+}
+
+priv fn report_side(name: str, body: Obj, compact: Obj, fam: Obj) needs { std.sys.Stdio } {
+    let ci = find(compact, name)
+    let fi = find(fam, name)
+    let before = stats(compact, ci)
+    let after = stats(fam, fi)
+    std.sys.Stdio.eprintln("${name}: tris ${before.3} -> ${after.3}; boundary ${before.0} -> ${after.0}; nonmanifold ${before.1} -> ${after.1}; inverted-winding ${before.2} -> ${after.2}")
+    let f = fam.faces[fi]
+    let nstrip = after.3 - before.3
+    let kstart = before.3 * 4u64
+    let orig_used: Set<u64> = Set.new()
+    let k = 0u64
+    while k < kstart { orig_used.insert(f[k]); k += 1u64 }
+    let stripv: Set<u64> = Set.new()
+    let counted: Set<u64> = Set.new()
+    k = kstart
+    while k + 3u64 < f.len() {
+        for e in 0..3u64 {
+            if !orig_used.contains(f[k + e]) { stripv.insert(f[k + e]) }
+        }
+        k += 4u64
+    }
+    let on_body = 0u64
+    let off_body = 0u64
+    let worst_on = 0.0f32
+    for v in stripv.items_view() {
+        let d = nearest(body.verts.view_of(), fam.verts[v])
+        if d <= 0.0002 { on_body += 1u64; if d > worst_on { worst_on = d } } else { off_body += 1u64 }
+    }
+    let seam = 0u64
+    k = kstart
+    while k + 3u64 < f.len() {
+        for e in 0..3u64 {
+            let a = f[k + e]
+            let b = f[k + (e + 1u64) % 3u64]
+            if !stripv.contains(a) && !stripv.contains(b) {
+                let key = edge_key(a, b)
+                if !counted.contains(key) { counted.insert(key); seam += 1u64 }
+            }
+        }
+        k += 4u64
+    }
+    std.sys.Stdio.eprintln("${name}: strip tris ${nstrip} (full grid would be 248); root vertices on body surface ${on_body} (worst ${worst_on} m), interior ${off_body}; seam edges shared with original membrane ${seam}")
+}
+
+priv fn scutes(fam: Obj, label: str, body: Obj) needs { std.sys.Stdio } {
+    let si = find(fam, "thigh_scutes")
+    let pts: Vec<emberclaw.V3> = []
+    for name in ["leg_r", "leg_l"] {
+        let li = find(fam, name)
+        for q in fam.faces[li] { if q != std.u64.MAX { pts.push(fam.verts[q]) } }
+    }
+    let seen: Set<u64> = Set.new()
+    let worst = 0.0f32
+    let sum = 0.0f32
+    let n = 0u64
+    let ge2 = 0u64
+    let least = 1.0e9f32
+    for q in fam.faces[si] {
+        if q != std.u64.MAX && !seen.contains(q) {
+            seen.insert(q)
+            let d = nearest(pts.view_of(), fam.verts[q])
+            if d > worst { worst = d }
+            sum += d
+            n += 1u64
+            if d > 0.002 { ge2 += 1u64 }
+            if d < least { least = d }
+        }
+    }
+    let bw = 0.0f32
+    let bs = 0.0f32
+    let bn = 0u64
+    for q in seen.items_view() {
+        let d = nearest(body.verts.view_of(), fam.verts[q])
+        if d > bw { bw = d }
+        bs += d
+        bn += 1u64
+    }
+    std.sys.Stdio.eprintln("${label} thigh_scutes vs body.obj: mean ${bs / bn.to_f32()} m, max ${bw} m")
+    std.sys.Stdio.eprintln("${label} thigh_scutes: ${n} vertices, nearest leg-vertex distance mean ${sum / n.to_f32()} m, min ${least} m, max ${worst} m, ${ge2} beyond 2 mm")
+}
+
+/// Ray parity (Moller-Trumbore, fixed skew direction) of point `q` against the
+/// triangles of one object: odd = inside a closed shell.
+priv fn inside(o: Obj, obj: u64, q: emberclaw.V3) -> bool {
+    let dir = emberclaw.v3(0.3127, 0.8213, 0.4745).unit()
+    let f = o.faces[obj]
+    let hits = 0u64
+    let k = 0u64
+    while k + 3u64 < f.len() {
+        let a = o.verts[f[k]]
+        let e1 = o.verts[f[k + 1u64]].sub(a)
+        let e2 = o.verts[f[k + 2u64]].sub(a)
+        let h = dir.cross(e2)
+        let det = e1.dot(h)
+        if std.f32.abs(det) > 1.0e-12 {
+            let inv = 1.0 / det
+            let s = q.sub(a)
+            let u = s.dot(h) * inv
+            if u >= 0.0 && u <= 1.0 {
+                let qv = s.cross(e1)
+                let v = dir.dot(qv) * inv
+                if v >= 0.0 && u + v <= 1.0 {
+                    let t = e2.dot(qv) * inv
+                    if t > 1.0e-7 { hits += 1u64 }
+                }
+            }
+        }
+        k += 4u64
+    }
+    hits % 2u64 == 1u64
+}
+
+/// Classifies each distinct thigh_scutes vertex as buried in the torso shell,
+/// buried in a thigh shell, or outside both (visible), with its distance to
+/// the nearest torso/leg vertex when outside.
+priv fn scute_parity(fam: Obj, body: Obj, label: str) needs { std.sys.Stdio } {
+    let si = find(fam, "thigh_scutes")
+    let bi = 0u64
+    let li = [find(fam, "leg_r"), find(fam, "leg_l")]
+    let seen: Set<u64> = Set.new()
+    let in_body = 0u64
+    let in_leg = 0u64
+    let outside = 0u64
+    let worst = 0.0f32
+    let near_pts: Vec<emberclaw.V3> = []
+    for q in body.verts { near_pts.push(q) }
+    for j in 0..2u64 { for q in fam.faces[li[j]] { if q != std.u64.MAX { near_pts.push(fam.verts[q]) } } }
+    for q in fam.faces[si] {
+        if q != std.u64.MAX && !seen.contains(q) {
+            seen.insert(q)
+            let p = fam.verts[q]
+            if inside(body, bi, p) { in_body += 1u64 }
+            else if inside(fam, li[0], p) || inside(fam, li[1], p) { in_leg += 1u64 }
+            else {
+                outside += 1u64
+                let d = nearest(near_pts.view_of(), p)
+                if d > worst { worst = d }
+            }
+        }
+    }
+    std.sys.Stdio.eprintln("${label} thigh_scutes parity: ${seen.len()} vertices -> buried in torso ${in_body}, buried in thigh ${in_leg}, outside both ${outside} (worst outside distance to nearest torso/leg vertex ${worst} m)")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 3u64 { return 2u8 }
+        let body = parse(std.sys.Fs.read_text(args[0]) catch { e => { std.sys.Stdio.eprintln("v5_pro_check: cannot read input"); let _ = e; return 1u8 } })
+        let compact = parse(std.sys.Fs.read_text(args[1]) catch { e => { std.sys.Stdio.eprintln("v5_pro_check: cannot read input"); let _ = e; return 1u8 } })
+        let fam = parse(std.sys.Fs.read_text(args[2]) catch { e => { std.sys.Stdio.eprintln("v5_pro_check: cannot read input"); let _ = e; return 1u8 } })
+        report_side("wing_r_membrane", body, compact, fam)
+        report_side("wing_l_membrane", body, compact, fam)
+        scutes(fam, "family", body)
+        scutes(compact, "compact", body)
+        scute_parity(fam, body, "family")
+        scute_parity(compact, body, "compact")
+        0u8
+    }
+}
+
+test "ray parity classifies points against a closed shell" {
+    let cube = "o cube\nv 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nv 0 0 1\nv 1 0 1\nv 1 1 1\nv 0 1 1\nf 1 3 2\nf 1 4 3\nf 5 6 7\nf 5 7 8\nf 1 2 6\nf 1 6 5\nf 2 3 7\nf 2 7 6\nf 3 4 8\nf 3 8 7\nf 4 1 5\nf 4 5 8\n"
+    let o = parse(cube)
+    assert inside(o, 0u64, emberclaw.v3(0.5, 0.5, 0.5))
+    assert !inside(o, 0u64, emberclaw.v3(1.5, 0.5, 0.5))
+    assert !inside(o, 0u64, emberclaw.v3(0.5, -0.4, 0.5))
+}
