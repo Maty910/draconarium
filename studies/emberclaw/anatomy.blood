@@ -1,0 +1,556 @@
+/// Approved Emberclaw Passant anatomy as one continuous smooth distance field:
+/// torso, neck up to HEAD_PIVOT, shoulders and both wing-forelimbs with the
+/// sculpted palm, articulated thumb and distal thumb knuckle.
+///
+/// Coordinates match the film exactly: metres, +Y up, +Z toward the head,
+/// shoulders and elbows swept back, both carpi planted at the exact `wing_pts`
+/// wrists (WRIST_R / WRIST_L). Excluded on purpose: head, wing membranes and
+/// finger spars, tail, hind legs, and the ivory wrist nail (combined from film).
+namespace emberclaw
+
+pub const WRIST_R: V3 = V3 { x: 0.526, y: 0.066, z: 0.512 }
+pub const WRIST_L: V3 = V3 { x: -0.454, y: 0.066, z: 0.584 }
+pub const HEAD_PIVOT: V3 = V3 { x: 0.0, y: 1.091, z: 0.863 }
+pub const TORSO_PIVOT: V3 = V3 { x: 0.0, y: 0.720, z: -0.100 }
+pub const ROOT_PIVOT: V3 = V3 { x: 0.0, y: 0.730, z: -0.500 }
+pub const NECK_PIVOT: V3 = V3 { x: 0.0, y: 0.760, z: 0.400 }
+
+pub struct WingPts {
+    pub shoulder: V3
+    pub elbow: V3
+    pub wrist: V3
+    pub fingers: [V3; 4]
+    pub bows: [V3; 4]
+    pub body: V3
+    pub nrm: V3
+}
+
+/// Exact Passant wing skeleton from the approved film (dragon.blood `wing_pts`).
+pub fn wing_pts(side: f32) -> WingPts {
+    if side > 0.0 {
+        WingPts {
+            shoulder: v3(0.180, 0.756, 0.265)
+            elbow: v3(0.615, 0.790, -0.250)
+            wrist: WRIST_R
+            fingers: [v3(0.495, 1.100, -0.600), v3(0.565, 1.350, -0.900),
+                      v3(0.620, 1.320, -1.170), v3(0.560, 0.980, -1.520)]
+            bows: [v3(0.035, 0.120, -0.150), v3(0.050, 0.130, -0.150),
+                   v3(0.055, 0.110, -0.160), v3(0.050, 0.070, -0.190)]
+            body: v3(0.225, 0.740, -0.720)
+            nrm: v3(0.90, 0.18, 0.40).unit()
+        }
+    } else {
+        WingPts {
+            shoulder: v3(-0.186, 0.760, 0.330)
+            elbow: v3(-0.610, 0.790, -0.190)
+            wrist: WRIST_L
+            fingers: [v3(-0.495, 1.095, -0.530), v3(-0.565, 1.345, -0.830),
+                      v3(-0.620, 1.315, -1.100), v3(-0.560, 0.985, -1.450)]
+            bows: [v3(-0.035, 0.120, -0.150), v3(-0.050, 0.130, -0.150),
+                   v3(-0.055, 0.110, -0.160), v3(-0.050, 0.070, -0.190)]
+            body: v3(-0.225, 0.740, -0.650)
+            nrm: v3(-0.90, 0.18, 0.40).unit()
+        }
+    }
+}
+
+/// Short articulated thumb of the Passant hand: root buried in the palm, basal
+/// joint, distal knuckle that houses the ivory nail, and the preserved
+/// floor-contact nail tip. Mirrors `bat_thumb_pts` from the film.
+pub fn thumb_pts(side: f32) -> [V3; 4] {
+    let w = wing_pts(side).wrist
+    let sd = if side > 0.0 { 1.0f32 } else { -1.0f32 }
+    [w.add(v3(0.004 * sd, 0.004, 0.006)), w.add(v3(0.007 * sd, -0.006, 0.034)),
+     w.add(v3(0.011 * sd, -0.020, 0.072)), w.add(v3(0.018 * sd, -0.065, 0.118))]
+}
+
+/// Torso spine control points (Passant, low horizontal body).
+pub fn torso_ctrl() -> [V3; 8] {
+    [v3(0.0, 0.680, -0.82), v3(0.0, 0.698, -0.64), v3(0.0, 0.685, -0.44), v3(0.0, 0.680, -0.24),
+     v3(0.0, 0.680, -0.04), v3(0.0, 0.700, 0.14), v3(0.0, 0.725, 0.30), v3(0.0, 0.750, 0.42)]
+}
+
+pub fn torso_w() -> [f32; 8] {
+    [0.142, 0.259, 0.305, 0.306, 0.324, 0.348, 0.336, 0.250]
+}
+
+pub fn torso_d() -> [f32; 8] {
+    [0.150, 0.245, 0.290, 0.319, 0.350, 0.376, 0.350, 0.252]
+}
+
+/// Short stout neck control points; the last point is HEAD_PIVOT.
+pub fn neck_ctrl() -> [V3; 7] {
+    [v3(0.0, 0.700, 0.200), v3(0.0, 0.735, 0.370), v3(0.0, 0.810, 0.505), v3(0.0, 0.915, 0.612),
+     v3(0.0, 1.010, 0.700), v3(0.0, 1.068, 0.778), HEAD_PIVOT]
+}
+
+pub fn neck_w() -> [f32; 7] {
+    [0.342, 0.350, 0.328, 0.298, 0.272, 0.248, 0.224]
+}
+
+pub fn neck_d() -> [f32; 7] {
+    [0.370, 0.392, 0.372, 0.334, 0.296, 0.262, 0.228]
+}
+
+priv fn radii_at(arr: [f32], u: f32) -> f32 {
+    let n = arr.len
+    if n == 0 {
+        return 0.0
+    }
+    if n == 1 {
+        return arr[0]
+    }
+    let f = clampf(u, 0.0, 1.0) * (n - 1u64).to_f32()
+    let i = std.f32.floor(f).to_u64()
+    let j = std.num.min<u64>(i + 1u64, n - 1u64)
+    let t = f - i.to_f32()
+    lerpf(arr[i], arr[j], t)
+}
+
+/// Continuous axial body: tapered elliptical tubes along the centripetal spline,
+/// each segment smoothly welded to the previous one.
+priv fn push_axial_chain(mut f: Field, ctrl: [V3], rw: [f32], rd: [f32], stations: u64,
+                         join_k: f32, blend_k: f32) {
+    let sp = Curve3D.centripetal(ctrl)
+    let pts: Vec<V3> = Vec.with_capacity<V3>(stations + 1u64)
+    let rxs: Vec<f32> = Vec.with_capacity<f32>(stations + 1u64)
+    let rys: Vec<f32> = Vec.with_capacity<f32>(stations + 1u64)
+    for i in 0..=stations {
+        let u = i.to_f32() / stations.to_f32()
+        pts.push(sp.eval(u))
+        rxs.push(radii_at(rw, u))
+        rys.push(radii_at(rd, u))
+    }
+    for i in 0..stations {
+        let prim = Prim.Tube {
+            a: pts[i], b: pts[i + 1u64],
+            ax: rxs[i], ay: rys[i], bx: rxs[i + 1u64], by: rys[i + 1u64],
+        }
+        let k = if i == 0u64 { join_k } else { blend_k }
+        field_push(mut f, prim, k)
+    }
+}
+
+/// Dense variable-radius capsule chain along the centripetal spline through
+/// `ctrl`, mirroring the film's `bat_chain_into` station/knot/radius layout.
+/// The first capsule smooth-unions into the accumulated field with `join_k`,
+/// consecutive links with `blend_k`.
+priv fn push_capsule_chain(mut f: Field, ctrl: [V3], radii: [f32], substeps: u64,
+                           blend_k: f32, join_k: f32) {
+    let n = ctrl.len
+    if n < 2u64 || radii.len < n {
+        return
+    }
+    let sp = Curve3D.centripetal(ctrl)
+    let total = 0.0f32
+    for i in 1..n {
+        total += std.f32.sqrt(ctrl[i].sub(ctrl[i - 1u64]).length())
+    }
+    let knots: Vec<f32> = Vec.with_capacity<f32>(n)
+    knots.push(0.0f32)
+    let acc = 0.0f32
+    for i in 1..n {
+        acc += std.f32.sqrt(ctrl[i].sub(ctrl[i - 1u64]).length())
+        knots.push(if i + 1u64 == n { 1.0f32 } else { acc / total })
+    }
+    let count = (n - 1u64) * substeps + 1u64
+    let stations: Vec<V3> = Vec.with_capacity<V3>(count)
+    let sr: Vec<f32> = Vec.with_capacity<f32>(count)
+    for seg in 0..(n - 1u64) {
+        for j in 0..substeps {
+            let frac = j.to_f32() / substeps.to_f32()
+            let u = lerpf(knots[seg], knots[seg + 1u64], frac)
+            stations.push(sp.eval(u))
+            sr.push(lerpf(radii[seg], radii[seg + 1u64], frac))
+        }
+    }
+    stations.push(ctrl[n - 1u64])
+    sr.push(radii[n - 1u64])
+    for i in 0..(stations.len() - 1u64) {
+        let r = 0.5 * (sr[i] + sr[i + 1u64])
+        let prim = Prim.Capsule { a: stations[i], b: stations[i + 1u64], radius: r }
+        let k = if i == 0u64 { join_k } else { blend_k }
+        field_push(mut f, prim, k)
+    }
+}
+
+/// Approved limb capsule radii along `arm_ctrl` (film `limb_r`).
+pub const LIMB_RADII: [f32; 8] = [0.122, 0.091, 0.071, 0.080, 0.108, 0.073, 0.040, 0.035]
+
+/// Dense stations per control span for the smooth limb sweep (7 spans × 16 = 112).
+pub const LIMB_SWEEP_SUBSTEPS: u64 = 16
+
+/// Constant radial offset added to the sweep radii so the single smooth tube
+/// keeps the approved limb volume (the old capsule cascade inflated the skin
+/// through repeated smooth unions; the sweep uses one hard union internally).
+pub const LIMB_RADIUS_OFFSET: f32 = 0.0062
+
+/// Oval-section depth relative to the transverse width. The near-shoulder
+/// section stays broad and shallow; the forearm belly is biased toward the
+/// alar fold before tapering into the wrist tendon.
+pub const LIMB_DEPTH_SCALE: [f32; 8] = [0.98, 0.96, 0.92, 0.91, 0.78, 0.84, 0.88, 0.82]
+
+/// Dense smooth-limb stations along the exact `arm_ctrl` spline: 16 sub-steps
+/// per control span with radii linearly interpolated per span exactly like the
+/// film `bat_chain_into` radius law. Landmarks (shoulder, elbow, wrist) sit on
+/// the stations, and the spacing is ~1 cm so the swept tube has no visible
+/// station-scale ripples.
+pub fn limb_sweep_stations(side: f32) -> (Vec<V3>, Vec<f32>) {
+    let p = wing_pts(side)
+    let ctrl = arm_ctrl(p)
+    let sp = Curve3D.centripetal(ctrl)
+    let sub = LIMB_SWEEP_SUBSTEPS
+    let n = 7u64 * sub + 1u64
+    let pts: Vec<V3> = Vec.with_capacity<V3>(n)
+    let radii: Vec<f32> = Vec.with_capacity<f32>(n)
+    for seg in 0..7u64 {
+        for j in 0..sub {
+            let f = j.to_f32() / sub.to_f32()
+            let u = lerpf(sp.knots[seg], sp.knots[seg + 1u64], f)
+            pts.push(sp.eval(u))
+            let base = lerpf(LIMB_RADII[seg], LIMB_RADII[seg + 1u64], f)
+            // Local humeral waist centered about 70% from shoulder to elbow.
+            // The smooth shoulders leave both exact control radii unchanged.
+            let waist = if seg == 1u64 {
+                let rise = smoothstep(0.20, 0.38, f)
+                let fall = 1.0 - smoothstep(0.58, 0.76, f)
+                rise * fall
+            } else {
+                0.0
+            }
+            radii.push(base * (1.0 - 0.22 * waist) + LIMB_RADIUS_OFFSET)
+        }
+    }
+    pts.push(ctrl[7])
+    radii.push(LIMB_RADII[7] + LIMB_RADIUS_OFFSET)
+    (pts, radii)
+}
+
+/// Dense oval-sweep dimensions (transverse width, depth toward/away from fold).
+pub fn limb_sweep_profiles(side: f32) -> (Vec<V3>, Vec<f32>, Vec<f32>) {
+    let source = limb_sweep_stations(side)
+    let pts = source.0
+    let widths = source.1
+    let depths: Vec<f32> = Vec.with_capacity<f32>(pts.len())
+    for i in 0..pts.len() {
+        let f = i.to_f32() / LIMB_SWEEP_SUBSTEPS.to_f32()
+        let seg = minf(std.f32.floor(f), 6.0).to_u64()
+        let local = clampf(f - seg.to_f32(), 0.0, 1.0)
+        let scale = lerpf(LIMB_DEPTH_SCALE[seg], LIMB_DEPTH_SCALE[seg + 1u64], local)
+        depths.push(widths[i] * scale)
+    }
+    (pts, widths, depths)
+}
+
+/// Smooth taper for the four alar digits: rounded proximal knuckle, long
+/// tapered spar, and a soft distal tip. `u` is normalized from root to tip.
+pub fn wing_digit_radius(digit: u64, u: f32) -> f32 {
+    let base = [0.041f32, 0.036, 0.032, 0.028][digit]
+    let tip = [0.010f32, 0.009, 0.008, 0.007][digit]
+    let t = smoothstep(0.08, 1.0, clampf(u, 0.0, 1.0))
+    lerpf(base, tip, t) + 0.006 * std.f32.exp(-((u - 0.16) / 0.09) * ((u - 0.16) / 0.09))
+}
+
+/// Continuous sculpt pass shared by every wing object: shallow membrane
+/// concavity away from digit spars plus a rounded knuckle and tapered digit
+/// profile near the four approved finger guides. The compact radial influence
+/// avoids discontinuities at the nearest-guide switch and keeps seams welded.
+pub fn wing_sculpt_point(p: V3, side: f32) -> V3 {
+    let wp = wing_pts(side)
+    let best_d = 1.0e9f32
+    let best_t = 0.0f32
+    let best_digit = 0u64
+    let best_q = wp.wrist
+    for i in 0..4u64 {
+        let tip = wp.fingers[i]
+        let ab = tip.sub(wp.wrist)
+        let l2 = ab.dot(ab)
+        let t = clampf(p.sub(wp.wrist).dot(ab) / l2, 0.0, 1.0)
+        let q = wp.wrist.add(ab.mul(t))
+        let d = p.sub(q).length()
+        if d < best_d {
+            best_d = d
+            best_t = t
+            best_digit = i
+            best_q = q
+        }
+    }
+    let spar = 1.0 - smoothstep(0.012, 0.060, best_d)
+    let knuckle = smoothstep(0.04, 0.13, best_t) * (1.0 - smoothstep(0.22, 0.38, best_t))
+    let radial = p.sub(best_q)
+    let profile = wing_digit_radius(best_digit, best_t)
+    let profile_scale = clampf(profile / 0.04, 0.65, 1.05)
+    let spar_delta = radial.mul(spar * profile_scale * (knuckle * 0.08 - smoothstep(0.12, 0.92, best_t) * 0.08))
+    let web = smoothstep(0.035, 0.15, best_d) * smoothstep(0.06, 0.28, best_t)
+    p.add(spar_delta).sub(wp.nrm.mul(0.003 * web))
+}
+
+/// Subtle alar respiration with zero displacement at the planted carpus. A
+/// single continuous field is shared across bones, membrane, web and claws so
+/// all seams move together; peak amplitude is 5 mm at full inspiration.
+pub fn wing_breath_point(p: V3, side: f32, amount: f32) -> V3 {
+    let wp = wing_pts(side)
+    let radial = p.sub(wp.wrist).length()
+    let fade = smoothstep(0.04, 0.28, radial)
+    p.add(wp.nrm.mul(clampf(amount, 0.0, 1.0) * 0.005 * fade))
+}
+
+/// Inverse-transpose approximation for a smooth wing sculpt/respiration field.
+pub fn wing_deform_normal(n: V3, p: V3, side: f32, breath: f32) -> V3 {
+    let nn = n.unit()
+    let axis = if std.f32.abs(nn.x) < 0.9 { v3(1.0, 0.0, 0.0) } else { v3(0.0, 1.0, 0.0) }
+    let t1 = nn.cross(axis).unit()
+    let t2 = nn.cross(t1).unit()
+    let eps = 5.0e-4f32
+    let a = wing_breath_point(wing_sculpt_point(p.add(t1.mul(eps)), side), side, breath)
+    let b = wing_breath_point(wing_sculpt_point(p.sub(t1.mul(eps)), side), side, breath)
+    let c = wing_breath_point(wing_sculpt_point(p.add(t2.mul(eps)), side), side, breath)
+    let d = wing_breath_point(wing_sculpt_point(p.sub(t2.mul(eps)), side), side, breath)
+    let out = a.sub(b).cross(c.sub(d)).unit()
+    if out.dot(nn) < 0.0 { out.mul(-1.0) } else { out }
+}
+
+pub fn wing_breath_normal(n: V3, p: V3, side: f32, breath: f32) -> V3 {
+    let nn = n.unit()
+    let axis = if std.f32.abs(nn.x) < 0.9 { v3(1.0, 0.0, 0.0) } else { v3(0.0, 1.0, 0.0) }
+    let t1 = nn.cross(axis).unit()
+    let t2 = nn.cross(t1).unit()
+    let eps = 5.0e-4f32
+    let a = wing_breath_point(p.add(t1.mul(eps)), side, breath)
+    let b = wing_breath_point(p.sub(t1.mul(eps)), side, breath)
+    let c = wing_breath_point(p.add(t2.mul(eps)), side, breath)
+    let d = wing_breath_point(p.sub(t2.mul(eps)), side, breath)
+    let out = a.sub(b).cross(c.sub(d)).unit()
+    if out.dot(nn) < 0.0 { out.mul(-1.0) } else { out }
+}
+
+/// Leading-web guide: shoulder, humerus apex, elbow, forearm belly and wrist.
+/// Exact `bat_arm_ctrl` from the film so the SDF arm centerline matches it.
+pub fn arm_ctrl(p: WingPts) -> [V3; 8] {
+    let sd = if p.elbow.x > 0.0 { 1.0f32 } else { -1.0f32 }
+    let s = p.shoulder
+    let e = p.elbow
+    let w = p.wrist
+    [s,
+     s.lerp(e, 0.45).add(v3(0.095 * sd, 0.072, -0.006)),
+     e,
+      e.add(v3(0.062 * sd, -0.050, 0.058)),
+     e.lerp(w, 0.32).add(v3(0.034 * sd, 0.016, 0.012)),
+     e.lerp(w, 0.58).add(v3(0.026 * sd, 0.0, 0.008)),
+     e.lerp(w, 0.82).add(v3(0.010 * sd, 0.0, 0.004)),
+     w]
+}
+
+/// One wing-forelimb: broad scapular root buried in the chest, dense humerus /
+/// forearm chain, carpal dome and sole pad, and the articulated thumb ending
+/// in its distal knuckle. Mirrors `build_bat_wing_arm` primitive-for-primitive.
+priv fn push_arm(mut f: Field, side: f32) {
+    let p = wing_pts(side)
+    let sd = if side > 0.0 { 1.0f32 } else { -1.0f32 }
+    let s = p.shoulder
+    let w = p.wrist
+    let root_ctrl: [V3; 4] = [
+        v3(0.062 * sd, 0.774, 0.208), v3(0.128 * sd, 0.772, 0.226),
+        s, s.add(v3(0.060 * sd, 0.034, -0.006))
+    ]
+    let root_r: [f32; 4] = [0.164, 0.146, 0.130, 0.116]
+    push_capsule_chain(mut f, root_ctrl, root_r, 3u64, 0.045, 0.050)
+    // One continuous oval sweep: broad deltoid/humerus, asymmetric forearm
+    // belly toward the fold, then a tendon-like taper into the enlarged carpus.
+    let profiles = limb_sweep_profiles(side)
+    field_push(mut f, .SweepOval { pts: profiles.0, widths: profiles.1,
+                                   depths: profiles.2, fold: p.nrm }, 0.040)
+    // Low fleshy hand pad: carpal dome, flattened sole pad and finger-root knuckle.
+    let palm = w.add(v3(0.004 * sd, 0.002, -0.008))
+    field_push(mut f, .Sphere { center: palm, radius: 0.044 }, 0.026)
+    field_push(mut f, .Box { center: w.add(v3(0.006 * sd, -0.032, -0.010)),
+                             half: v3(0.034, 0.004, 0.030), radius: 0.024 }, 0.028)
+    field_push(mut f, .Sphere { center: w.add(v3(-0.004 * sd, 0.016, -0.020)), radius: 0.044 }, 0.028)
+    // Short articulated thumb: palm root, basal joint, distal knuckle.
+    let th = thumb_pts(side)
+    field_push(mut f, .Capsule { a: th[0], b: th[1], radius: 0.028 }, 0.012)
+    field_push(mut f, .Sphere { center: th[1], radius: 0.028 }, 0.010)
+    field_push(mut f, .Capsule { a: th[1], b: th[2], radius: 0.025 }, 0.010)
+    field_push(mut f, .Sphere { center: th[2], radius: 0.023 }, 0.009)
+}
+
+/// Complete continuous Emberclaw torso + neck + shoulders + arms distance field.
+/// The field is negative inside. Torso and neck are tapered elliptical tubes;
+/// shoulders use the approved scapular capsule chains, each limb is one smooth
+/// swept tube along `arm_ctrl` (no capsule-station ripples), and the palms and
+/// thumb knuckles are unchanged.
+pub fn emberclaw_field() -> Field {
+    let f = field_new()
+    // Torso: 18 smooth-welded elliptical segments.
+    push_axial_chain(mut f, torso_ctrl(), torso_w(), torso_d(), 18u64, 0.0, 0.025)
+    // Neck: welded into the chest with a broad blend, closes at HEAD_PIVOT.
+    push_axial_chain(mut f, neck_ctrl(), neck_w(), neck_d(), 12u64, 0.060, 0.025)
+    // Shoulders and wing-forelimbs, welded into the chest.
+    push_arm(mut f, 1.0)
+    push_arm(mut f, -1.0)
+    // Trim the rounded rear cap of the torso chain at the approved rump plane
+    // (film torso ends at z = -0.82; original body bounds stop at z = -0.8417).
+    field_set_clip(mut f, v3(-1.0e6, -1.0e6, -0.835), v3(1.0e6, 1.0e6, 1.0e6), 0.02)
+    f
+}
+
+/// V5 anchors are intentionally independent from the approved v4 skeleton.
+/// +Z points to the head; elbows are open laterally and swept a little farther
+/// back from the chest. Carpi stay planted and HEAD_PIVOT remains registered.
+pub fn v5_wing_pts(side: f32) -> WingPts {
+    let wrist = if side > 0.0 { v3(0.472, 0.066, 0.478) } else { v3(-0.430, 0.066, 0.550) }
+    let shoulder = if side > 0.0 { v3(0.205, 0.748, 0.315) } else { v3(-0.205, 0.748, 0.345) }
+    let elbow = if side > 0.0 { v3(0.521, 0.704, -0.005) } else { v3(-0.510, 0.704, 0.045) }
+    let base = wing_pts(side)
+    WingPts {
+        shoulder, elbow, wrist,
+        fingers: base.fingers,
+        bows: base.bows,
+        body: base.body,
+        nrm: base.nrm,
+    }
+}
+
+/// V5b neck centerline makes a visible S transition from chest to jaw.
+pub fn v5_neck_ctrl() -> [V3; 7] {
+    [v3(0.0, 0.725, 0.220), v3(0.0, 0.765, 0.390),
+     v3(0.0, 0.855, 0.515), v3(0.0, 0.950, 0.590),
+     v3(0.0, 1.030, 0.670), v3(0.0, 1.072, 0.790), HEAD_PIVOT]
+}
+
+pub fn v5_neck_w() -> [f32; 7] {
+    [0.265, 0.238, 0.205, 0.188, 0.188, 0.178, 0.170]
+}
+
+pub fn v5_neck_d() -> [f32; 7] {
+    [0.292, 0.270, 0.238, 0.215, 0.215, 0.204, 0.196]
+}
+
+/// Station on the 7-span arm centerline; `s` in 0..7 (0 shoulder, 2 elbow, 7 wrist).
+priv fn arm_at(sp: Curve3D, s: f32) -> V3 {
+    let c = clampf(s, 0.0, 7.0)
+    let seg = minf(std.f32.floor(c), 6.0).to_u64()
+    sp.eval(lerpf(sp.knots[seg], sp.knots[seg + 1u64], c - seg.to_f32()))
+}
+
+priv fn arm_dir(sp: Curve3D, s: f32) -> V3 {
+    arm_at(sp, s + 0.05).sub(arm_at(sp, s - 0.05)).unit()
+}
+
+/// Unit vector `d` made perpendicular to the limb tangent `t`.
+priv fn off_dir(t: V3, d: V3) -> V3 {
+    d.sub(t.mul(d.dot(t))).unit()
+}
+
+/// One muscle belly: a welded capsule chain riding the arm centerline at the
+/// given stations, displaced toward `d` (world direction) and with its own radii.
+priv fn push_belly(mut f: Field, sp: Curve3D, st: [f32], d: V3, off: [f32], rad: [f32],
+                   subs: u64, k: f32) {
+    let pts: Vec<V3> = Vec.with_capacity<V3>(st.len)
+    for i in 0..st.len {
+        pts.push(arm_at(sp, st[i]).add(off_dir(arm_dir(sp, st[i]), d).mul(off[i])))
+    }
+    push_capsule_chain(mut f, pts, rad, subs, k, k)
+}
+
+/// Pro wing-arm: slimmer bone sweep carrying separate muscle bellies --
+/// deltoid cap, triceps (long + lateral heads), biceps, olecranon/epicondyle
+/// elbow knob, tapering forearm with flexor/extensor bellies, then a planted
+/// carpal block with pisiform, palm pad and stout thumb.
+priv fn push_v5_arm_pro(mut f: Field, side: f32) {
+    let p = v5_wing_pts(side)
+    let sd = if side > 0.0 { 1.0f32 } else { -1.0f32 }
+    let sp = Curve3D.centripetal(arm_ctrl(p))
+    let w = p.wrist
+    let up = v3(0.0, 1.0, 0.0)
+    let back = v3(0.0, 0.0, -1.0)
+    let front = v3(0.0, 0.0, 1.0)
+    let out = v3(sd, 0.0, 0.0)
+    // Bone/skin core: narrower than the old noodle so the bellies read.
+    let pts: Vec<V3> = Vec.with_capacity<V3>(113u64)
+    let widths: Vec<f32> = Vec.with_capacity<f32>(113u64)
+    let depths: Vec<f32> = Vec.with_capacity<f32>(113u64)
+    let r: [f32; 8] = [0.112, 0.092, 0.074, 0.076, 0.066, 0.052, 0.040, 0.036]
+    let d: [f32; 8] = [0.98, 0.96, 0.93, 0.92, 0.88, 0.90, 0.92, 0.92]
+    for seg in 0..7u64 {
+        for j in 0..16u64 {
+            let t = j.to_f32() / 16.0
+            pts.push(sp.eval(lerpf(sp.knots[seg], sp.knots[seg + 1u64], t)))
+            let width = lerpf(r[seg], r[seg + 1u64], t)
+            widths.push(width)
+            depths.push(width * lerpf(d[seg], d[seg + 1u64], t))
+        }
+    }
+    pts.push(w)
+    widths.push(r[7])
+    depths.push(r[7] * d[7])
+    field_push(mut f, .SweepOval { pts, widths, depths, fold: p.nrm }, 0.045)
+    // Deltoid: round, proud shoulder cap above and outside the scapular root.
+    field_push(mut f, .Sphere { center: p.shoulder.add(v3(0.075 * sd, 0.050, 0.010)), radius: 0.112 }, 0.034)
+    field_push(mut f, .Capsule { a: p.shoulder.add(v3(0.060 * sd, 0.062, 0.045)),
+                                 b: arm_at(sp, 0.55).add(v3(0.0, 0.045, 0.0)), radius: 0.088 }, 0.030)
+    // Triceps: dorsal-posterior long head with a tendon taper toward the elbow.
+    push_belly(mut f, sp, [0.55, 0.90, 1.25, 1.62, 1.95], up.mul(0.55).add(back.mul(0.85)),
+               [0.040, 0.050, 0.052, 0.040, 0.028], [0.060, 0.074, 0.076, 0.058, 0.040], 3u64, 0.030)
+    // Lateral head: outer bulge that makes the arm read thick from the front.
+    push_belly(mut f, sp, [0.80, 1.15, 1.50, 1.80], out.mul(0.8).add(up.mul(0.5)),
+               [0.040, 0.046, 0.040, 0.026], [0.046, 0.058, 0.050, 0.036], 3u64, 0.026)
+    // Biceps / brachialis: anterior-ventral belly, plumper than the old tube.
+    push_belly(mut f, sp, [0.60, 0.95, 1.30, 1.70], front.mul(0.8).add(up.mul(-0.5)).add(out.mul(0.2)),
+               [0.034, 0.044, 0.040, 0.028], [0.048, 0.058, 0.052, 0.038], 3u64, 0.028)
+    // Elbow: olecranon knob behind the joint and an outward epicondyle.
+    let e = p.elbow
+    field_push(mut f, .Sphere { center: e.add(v3(0.014 * sd, 0.022, -0.052)), radius: 0.050 }, 0.026)
+    field_push(mut f, .Sphere { center: e.add(v3(0.050 * sd, -0.005, -0.004)), radius: 0.046 }, 0.024)
+    // Forearm: flexor belly behind, smaller extensor in front, both vanishing
+    // into a narrow wrist before the carpal block.
+    push_belly(mut f, sp, [2.25, 2.80, 3.40, 4.20, 5.00], back.mul(0.75).add(out.mul(0.45)),
+               [0.040, 0.044, 0.038, 0.028, 0.018], [0.060, 0.068, 0.058, 0.042, 0.028], 3u64, 0.030)
+    push_belly(mut f, sp, [2.35, 2.90, 3.50, 4.30], front.mul(0.7).add(out.mul(0.3)),
+               [0.034, 0.036, 0.030, 0.020], [0.046, 0.050, 0.042, 0.030], 3u64, 0.028)
+    // Carpus: slim wrist, pisiform bump behind, wedge palm pad that keeps the ground contact.
+    field_push(mut f, .Capsule { a: w.add(v3(-0.020 * sd, 0.010, -0.004)),
+                                 b: w.add(v3(0.024 * sd, 0.010, 0.000)), radius: 0.042 }, 0.022)
+    field_push(mut f, .Sphere { center: w.add(v3(0.014 * sd, 0.026, -0.044)), radius: 0.028 }, 0.018)
+    field_push(mut f, .Capsule { a: w.add(v3(-0.016 * sd, -0.030, -0.006)),
+                                 b: w.add(v3(0.026 * sd, -0.030, 0.004)), radius: 0.032 }, 0.026)
+    // Knuckle ridge where the wing digits leave the hand.
+    field_push(mut f, .Capsule { a: w.add(v3(-0.010 * sd, -0.016, 0.026)),
+                                 b: w.add(v3(0.040 * sd, -0.016, 0.022)), radius: 0.022 }, 0.014)
+    // Thumb: medial, two phalanges hinted (basal knuckle + distal pad), raised a
+    // little so its ivory claw (v5_arm_claws) hangs down beside the palm to the floor.
+    let th = [w.add(v3(-0.012 * sd, 0.006, 0.018)), w.add(v3(-0.021 * sd, 0.012, 0.048)),
+              w.add(v3(-0.026 * sd, 0.012, 0.078))]
+    field_push(mut f, .Capsule { a: th[0], b: th[1], radius: 0.031 }, 0.016)
+    field_push(mut f, .Sphere { center: th[1], radius: 0.034 }, 0.012)
+    field_push(mut f, .Capsule { a: th[1], b: th[2], radius: 0.026 }, 0.010)
+    field_push(mut f, .Sphere { center: th[2], radius: 0.027 }, 0.010)
+}
+
+/// V5b torso + neck + wing arms. Head, shoulder, elbow and carpus anchors stay
+/// unchanged from v5; the chest sits lower/back and deltoid joins more softly.
+pub fn v5_body(cfg: GridConfig) -> Mesh fails { MeshError } {
+    let f = field_new()
+    let torso: [V3; 8] = [
+        v3(0.0, 0.640, -0.76), v3(0.0, 0.660, -0.58),
+        v3(0.0, 0.665, -0.36), v3(0.0, 0.675, -0.14),
+        v3(0.0, 0.690, 0.06), v3(0.0, 0.710, 0.18),
+        v3(0.0, 0.755, 0.285), v3(0.0, 0.795, 0.365)
+    ]
+    let tw: [f32; 8] = [0.145, 0.238, 0.282, 0.292, 0.300, 0.305, 0.292, 0.225]
+    let td: [f32; 8] = [0.150, 0.235, 0.275, 0.290, 0.300, 0.305, 0.288, 0.228]
+    push_axial_chain(mut f, torso, tw, td, 18u64, 0.0, 0.030)
+    push_axial_chain(mut f, v5_neck_ctrl(), v5_neck_w(), v5_neck_d(), 16u64, 0.064, 0.026)
+    for side in [1.0f32, -1.0f32] {
+        let p = v5_wing_pts(side)
+        let sd = if side > 0.0 { 1.0f32 } else { -1.0f32 }
+        let root: [V3; 4] = [
+            v3(0.075 * sd, 0.755, 0.185), v3(0.145 * sd, 0.750, 0.215),
+            p.shoulder, p.shoulder.add(v3(0.055 * sd, 0.025, 0.015))
+        ]
+        push_capsule_chain(mut f, root, [0.132, 0.128, 0.118, 0.108], 4u64, 0.055, 0.052)
+        push_v5_arm_pro(mut f, side)
+    }
+    field_set_clip(mut f, v3(-1.0e6, -1.0e6, -0.790), v3(1.0e6, 1.0e6, 1.0e6), 0.02)
+    mesh_field(f, cfg)?
+}
